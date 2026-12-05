@@ -11,9 +11,12 @@ $out = Get-LongPath (Resolve-Path (Join-Path $PSScriptRoot '..\out')).Path
 Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -match 'memguard\.ps1' } |
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 for ($i = 0; $i -lt 10; $i++) {
-    $p = @(Get-Process xnuwin* -ErrorAction SilentlyContinue | Where-Object { $_.Path -and (Get-LongPath $_.Path).StartsWith($out + '\', 'OrdinalIgnoreCase') -and $Keep -notcontains $_.Id })
+    # the program's path; Windows sometimes reports none (a process in the middle of an exec): its command line's first word
+    $p = @(Get-CimInstance Win32_Process -Filter "Name like 'xnuwin%'" | Where-Object {
+        $exe = if ($_.ExecutablePath) { $_.ExecutablePath } elseif ($_.CommandLine -match '^\s*"([^"]+)"|^\s*(\S+)') { "$($Matches[1])$($Matches[2])" } else { '' }
+        $exe -and (Get-LongPath $exe).StartsWith($out + '\', 'OrdinalIgnoreCase') -and $Keep -notcontains [int]$_.ProcessId })
     if (-not $p) { break }
-    $p | Stop-Process -Force -ErrorAction SilentlyContinue
+    $p | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     Start-Sleep -Milliseconds 500
 }
 if (-not $Quiet) { 'session stopped' }

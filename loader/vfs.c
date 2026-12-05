@@ -224,11 +224,31 @@ static const char *absolute(int64_t dirfd, const char *path, char *buf, size_t n
 // (/Applications/Safari.app -> ../System/Cryptexes/App/System/Applications/Safari.app). Followed here, as macOS
 // would: 1 and the path with it replaced in next. Looked for only when Windows finds nothing there while it finds
 // the parent folder (a missing file costs one more lookup), or when the path itself is a link to follow.
+// In a root of xnuwin's own links instead (made without Windows symlinks: loader/bsd.c, "midway in a path"), the
+// path is rewritten once with the links on the way followed, then the path itself followed when it is one; a
+// walk over the path's folders, as for Windows symlinks, would look each one up again from the top.
+static int link_target_next(const char *pre, const char *tgt, const char *rest, char *next, size_t n) {
+    if (tgt[0] == '/') snprintf(next, n, "%s%s", tgt, rest);
+    else {
+        const char *slash = strrchr(pre, '/');
+        snprintf(next, n, "%.*s/%s%s", (int)(slash - pre), pre, tgt, rest);
+    }
+    return 1;
+}
 static int ntfs_link_on_way(const char *path, int follow, char *next, size_t n) {
     extern int bsd_ntfs_link(const char *mac, char *out, size_t n);
+    extern int bsd_shim_link(const char *mac, char *out, size_t n);
+    extern int bsd_shim_links_root(void);
+    extern const char *bsd_mid_links(const char *p, char *out, size_t n);
+    char pre[LD_PATH], tgt[LD_PATH];
+    if (bsd_shim_links_root()) {      // a root of xnuwin's own links (no Windows symlinks): one rewrite, then the path
+        const char *q = bsd_mid_links(path, pre, sizeof pre);
+        if (q != path) { snprintf(next, n, "%s", q); return 1; }
+        if (follow && !bsd_shim_link(path, tgt, sizeof tgt)) return link_target_next(path, tgt, "", next, n);
+        return 0;
+    }
     DWORD at = ntfs_attr(path);
     if (at != INVALID_FILE_ATTRIBUTES && !(follow && (at & FILE_ATTRIBUTE_REPARSE_POINT))) return 0;
-    char pre[LD_PATH], tgt[LD_PATH];
     if (at == INVALID_FILE_ATTRIBUTES) {
         const char *slash = strrchr(path, '/');
         if (!slash || slash == path) return 0;

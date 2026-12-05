@@ -76,10 +76,37 @@ void link_add_prefixed(const char *from, const char *to) {
     }
 }
 
+// xnuwin's own link: "<path>.xnuwin-link", a file holding the target as macOS sees it, which the loader follows
+// (loader/bsd.c, symlinks). Made when Windows refuses symlinks (no Developer Mode), or always with XNUWIN_LINKS=shim.
+static int shim_link(const WCHAR *lp, const char *target) {
+    size_t n = wcslen(lp);
+    WCHAR *sp = malloc((n + 16) * sizeof(WCHAR));
+    wcscpy(sp, lp); wcscat(sp, L".xnuwin-link");
+    HANDLE h = CreateFileW(sp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    free(sp);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    DWORD put = 0;
+    BOOL ok = WriteFile(h, target, (DWORD)strlen(target), &put, NULL);
+    CloseHandle(h);
+    return ok && put == strlen(target);
+}
+static int link_there(const WCHAR *lp) {                 // the link, or something real, is at lp already
+    if (GetFileAttributesW(lp) != INVALID_FILE_ATTRIBUTES || GetLastError() == ERROR_ACCESS_DENIED) return 1;
+    size_t n = wcslen(lp);
+    WCHAR *sp = malloc((n + 16) * sizeof(WCHAR));
+    wcscpy(sp, lp); wcscat(sp, L".xnuwin-link");
+    int there = GetFileAttributesW(sp) != INVALID_FILE_ATTRIBUTES;
+    free(sp);
+    return there;
+}
+
 // Each link once its target resolves (links through links: several passes); what never resolves
 // is made dangling, as on macOS. Relative targets stay relative; absolute ones point under the root.
+// A Windows symlink where Windows allows one (Developer Mode), else xnuwin's own link.
 int links_make(const WCHAR *root) {
-    size_t made = 0, there = 0, dangling = 0, failed = 0;
+    size_t made = 0, there = 0, dangling = 0, failed = 0, shim = 0;
+    const char *mode = getenv("XNUWIN_LINKS");
+    int only_shim = mode && !strcmp(mode, "shim"), refused = 0;
     char *done = calloc(nlinks ? nlinks : 1, 1);
     for (int pass = 0; pass < 16; pass++) {
         int last = pass == 15;
@@ -88,8 +115,12 @@ int links_make(const WCHAR *root) {
             if (done[i]) continue;
             WCHAR *lp = wpath(root, links[i].path), *t = wide(links[i].target), *tp;
             for (WCHAR *c = t; *c; c++) if (*c == L'/') *c = L'\\';
-            if (GetFileAttributesW(lp) != INVALID_FILE_ATTRIBUTES || GetLastError() == ERROR_ACCESS_DENIED) {
-                done[i] = 1; there++; progress++; free(lp); free(t); continue;
+            if (link_there(lp)) { done[i] = 1; there++; progress++; free(lp); free(t); continue; }
+            if (only_shim || refused) {                     // xnuwin's own links: nothing to wait for
+                make_parents(lp);
+                if (shim_link(lp, links[i].target)) { made++; shim++; }
+                else if (failed++ < 10) fprintf(stderr, "xnuwin-setup: link %s -> %s: error %lu\n", links[i].path, links[i].target, GetLastError());
+                done[i] = 1; progress++; free(lp); free(t); continue;
             }
             if (t[0] == L'\\') tp = wpath(root, links[i].target);
             else {
@@ -106,6 +137,11 @@ int links_make(const WCHAR *root) {
             const WCHAR *target = t[0] == L'\\' ? tp + 4 : t;                 // absolute: the Windows path, no \\?\ */
             DWORD flags = 0x2 /* ALLOW_UNPRIVILEGED_CREATE */ | (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) ? 1 : 0);
             if (CreateSymbolicLinkW(lp, target, flags)) { made++; if (a == INVALID_FILE_ATTRIBUTES) dangling++; }
+            else if (GetLastError() == ERROR_PRIVILEGE_NOT_HELD) {   // no Developer Mode: xnuwin's own links from here on
+                refused = 1;
+                if (shim_link(lp, links[i].target)) { made++; shim++; }
+                else if (failed++ < 10) fprintf(stderr, "xnuwin-setup: link %s -> %s: error %lu\n", links[i].path, links[i].target, GetLastError());
+            }
             else if (failed++ < 10) fprintf(stderr, "xnuwin-setup: symlink %s -> %s: error %lu\n", links[i].path, links[i].target, GetLastError());
             done[i] = 1; progress++;
             free(lp); free(t); free(tp);
@@ -113,9 +149,15 @@ int links_make(const WCHAR *root) {
         if (!progress && pass < 14) pass = 14;                                 // only dangling ones left
     }
     free(done);
-    SAY("  %zu symlinks made (%zu dangling, as on macOS), %zu there already, %zu failed\n", made, dangling, there, failed);
-    if (failed && made == 0)
-        fprintf(stderr, "xnuwin-setup: Windows refused every symlink: turn on Developer Mode (Settings > System > For developers)\n");
+    if (shim) {                       // the loader then follows them midway in a path too (loader/bsd.c)
+        WCHAR *d = wpath(root, "/.xnuwin"), *m = wpath(root, "/.xnuwin/shim-links");
+        CreateDirectoryW(d, NULL);
+        HANDLE h = CreateFileW(m, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        free(d); free(m);
+    }
+    if (shim) SAY("  %zu links made as xnuwin's own (%zu as Windows symlinks), %zu there already, %zu failed\n", made, made - shim, there, failed);
+    else SAY("  %zu symlinks made (%zu dangling, as on macOS), %zu there already, %zu failed\n", made, dangling, there, failed);
     return failed ? -1 : 0;
 }
 

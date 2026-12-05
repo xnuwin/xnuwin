@@ -222,9 +222,150 @@ static const char *mac_abs(const char *p, char *out, size_t n) {
     return out;
 }
 
+// ---- xnuwin's own links midway in a path ---------------------------------------------------------
+// A root made without Windows symlinks (no Developer Mode: setup/xnuwin-setup.c) holds macOS's symlinks as
+// xnuwin's own links, "<path>.xnuwin-link" files holding the target (symlinks, below). Windows follows a Windows
+// symlink anywhere in a path by itself, but not these: a path through one (/etc/hosts, /etc being a link to
+// private/etc) is rewritten here, before Windows sees it. Only in such a root (marked by <root>/.xnuwin/shim-links), and
+// only when the path's folder isn't there as it stands. The last component is left alone (lstat, unlink and
+// readlink work on the link itself; stat and open follow it themselves).
+static int mid_links_on = -1;
+// Folders found missing on NTFS with no link of ours there (most of the system volume's: they are only in its
+// archive): nothing below one is on NTFS either, so a path under it needs no more lookups. Kept for a second, and
+// forgotten when this process makes a folder, a link or a rename (another process's new link is seen within a second).
+#define NOLINK_N 512
+#define NOLINK_MS 1000
+static struct { uint64_t h; uint32_t len; ULONGLONG at; } nolink[NOLINK_N];
+static SRWLOCK nolink_lk = SRWLOCK_INIT;
+static uint64_t nolink_hash(const char *p, size_t len) {
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < len; i++) h = (h ^ (uint8_t)p[i]) * 1099511628211ull;
+    return h;
+}
+static int nolink_has(const char *p, size_t len) {
+    uint64_t h = nolink_hash(p, len);
+    AcquireSRWLockShared(&nolink_lk);
+    int hit = nolink[h % NOLINK_N].h == h && nolink[h % NOLINK_N].len == len && GetTickCount64() - nolink[h % NOLINK_N].at < NOLINK_MS;
+    ReleaseSRWLockShared(&nolink_lk);
+    return hit;
+}
+static void nolink_add(const char *p, size_t len) {
+    uint64_t h = nolink_hash(p, len);
+    AcquireSRWLockExclusive(&nolink_lk);
+    nolink[h % NOLINK_N].h = h; nolink[h % NOLINK_N].len = (uint32_t)len; nolink[h % NOLINK_N].at = GetTickCount64();
+    ReleaseSRWLockExclusive(&nolink_lk);
+}
+static void nolink_forget(void) {
+    AcquireSRWLockExclusive(&nolink_lk);
+    memset(nolink, 0, sizeof nolink);
+    ReleaseSRWLockExclusive(&nolink_lk);
+}
+static int nolink_under(const char *p, size_t upto) {     // some folder of p[0..upto) is a known missing one
+    for (size_t i = 1; i <= upto; i++)
+        if ((p[i] == '/' || i == upto) && nolink_has(p, i)) return 1;
+    return 0;
+}
+static DWORD win_attr(const char *wp) { WCHAR *w = long_path(wp); DWORD a = GetFileAttributesW(w); free(w); return a; }
+static void win_of(const char *mac, size_t len, char *out, size_t n) {    // <root>\<mac[0..len)>, backslashes
+    snprintf(out, n, "%s%.*s", root, (int)len, mac);
+    for (char *c = out; *c; c++) if (*c == '/') *c = '\\';
+}
+static int sidecar_read(const char *wp_link, char *t, size_t n) {          // the target in <path>.xnuwin-link
+    HANDLE h = ld_open_file(wp_link);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    DWORD got = 0;
+    ReadFile(h, t, (DWORD)n - 1, &got, NULL);
+    CloseHandle(h);
+    while (got && (t[got - 1] == '\n' || t[got - 1] == '\r')) got--;
+    t[got] = 0;
+    return got ? 0 : -1;
+}
+static void mac_normalize(char *p) {                     // "/a/./b/../c//d" -> "/a/c/d"
+    char out[LD_PATH]; size_t o = 0;
+    const char *s = p;
+    while (*s) {
+        while (*s == '/') s++;
+        if (!*s) break;
+        const char *e = strchr(s, '/'); size_t l = e ? (size_t)(e - s) : strlen(s);
+        if (l == 1 && s[0] == '.') { s += l; continue; }
+        if (l == 2 && s[0] == '.' && s[1] == '.') {        // back to the slash before the last name
+            while (o && out[o - 1] != '/') o--;
+            if (o) o--;
+            s += l; continue;
+        }
+        if (o + l + 2 >= sizeof out) break;
+        out[o++] = '/'; memcpy(out + o, s, l); o += l; s += l;
+    }
+    out[o] = 0;
+    snprintf(p, LD_PATH, "%s", o ? out : "/");
+}
+static int shim_links_root(void) {      // this root holds macOS's symlinks as xnuwin's own links (setup marks it so)
+    if (mid_links_on < 0) { char e[LD_PATH]; win_of("/.xnuwin/shim-links", 19, e, sizeof e); mid_links_on = win_attr(e) != INVALID_FILE_ATTRIBUTES; }
+    return mid_links_on;
+}
+static const char *mid_links(const char *p, char *out, size_t n) {
+    if (p[0] != '/') return p;
+    if (!shim_links_root()) return p;
+    char cur[LD_PATH], wp[LD_PATH + 16], t[1024];
+    snprintf(cur, sizeof cur, "%s", p);
+    int changed = 0;
+    for (int hop = 0; hop < 16; hop++) {
+        const char *last = strrchr(cur, '/');
+        if (last == cur) break;                            // "/x": nothing on the way
+        if (nolink_under(cur, (size_t)(last - cur))) break;   // a folder on the way is known missing, with no link
+        win_of(cur, (size_t)(last - cur), wp, LD_PATH);
+        if (win_attr(wp) != INVALID_FILE_ATTRIBUTES) break;   // its folder is there: nothing to follow
+        int followed = 0;
+        for (const char *s = strchr(cur + 1, '/'); s && s <= last; s = strchr(s + 1, '/')) {
+            win_of(cur, (size_t)(s - cur), wp, LD_PATH);
+            if (win_attr(wp) != INVALID_FILE_ATTRIBUTES) continue;
+            strcat(wp, ".xnuwin-link");
+            if (sidecar_read(wp, t, sizeof t)) {           // the first missing one is no link: simply missing
+                nolink_add(cur, (size_t)(s - cur));
+                break;
+            }
+            char next[LD_PATH];
+            if (t[0] == '/') snprintf(next, sizeof next, "%s%s", t, s);
+            else {
+                const char *dir = s - 1;                    // the link's folder: up to the slash before its name
+                while (dir > cur && *dir != '/') dir--;
+                snprintf(next, sizeof next, "%.*s/%s%s", (int)(dir - cur), cur, t, s);
+            }
+            mac_normalize(next);
+            snprintf(cur, sizeof cur, "%s", next);
+            changed = followed = 1;
+            break;
+        }
+        if (!followed) break;
+    }
+    if (!changed) return p;
+    snprintf(out, n, "%s", cur);
+    return out;
+}
+int bsd_shim_links_root(void) { return shim_links_root(); }
+const char *bsd_mid_links(const char *p, char *out, size_t n) { return mid_links(p, out, n); }
+// vfs.c: the target of xnuwin's own link at a macOS path (nothing real there), NUL-terminated (0), or -1
+int bsd_shim_link(const char *mac, char *out, size_t n) {
+    char wp[LD_PATH + 16], m[LD_PATH];
+    if (!shim_links_root()) return -1;                     // (a root with Windows symlinks: none of these)
+    const char *q = mid_links(mac, m, sizeof m);
+    if (q[0] != '/') return -1;
+    const char *sl = strrchr(q, '/');
+    if (sl > q && nolink_under(q, (size_t)(sl - q))) return -1;   // its folder isn't on NTFS: no link file there
+    win_of(q, strlen(q), wp, LD_PATH);
+    if (win_attr(wp) != INVALID_FILE_ATTRIBUTES) return -1;
+    strcat(wp, ".xnuwin-link");
+    return sidecar_read(wp, out, n);
+}
+
 static void win_path(const char *p, char *out, size_t n) {
-    if (p[0] == '/' && bsd_data_path(p)) snprintf(out, n, "%s%s", root, p + 20);   // /System/Volumes/Data/x: <root>\x
-    else if (p[0] == '/') snprintf(out, n, "%s%s", root, p);
+    char m[LD_PATH];
+    if (p[0] == '/' && bsd_data_path(p)) {                 // /System/Volumes/Data/x: /x (and the volume itself: the root)
+        p += 20;
+        if (!*p) { snprintf(out, n, "%s", root); return; }
+    }
+    if (p[0] == '/' && shim_links_root()) p = mid_links(p, m, sizeof m);
+    if (p[0] == '/') snprintf(out, n, "%s%s", root, p);
     else snprintf(out, n, "%s", p);                       // relative, or already a Windows path
     for (char *c = out; *c; c++) if (*c == '/') *c = '\\';
 }
@@ -3175,6 +3316,7 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
     }
     // ---- directory entries ----
     case 136: case 475: {                                  // mkdir(path, mode) / mkdirat(fd, path, mode)
+        nolink_forget();                                   // (folders known missing may be there now)
         char ab[LD_PATH], wp[LD_PATH];
         const char *p = n == 475 ? at_path(a1, (const char *)a2, ab, sizeof ab) : (const char *)a1;
         if (!p) { *err = D_EBADF; return 1; }
@@ -3206,6 +3348,7 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
         return 1;
     }
     case 128: case 465: case 488: {                        // rename / renameat(ffd, from, tfd, to) / renameatx_np(..., flags)
+        nolink_forget();                                   // (folders known missing may be there now)
         char ab1[LD_PATH], ab2[LD_PATH], w1[LD_PATH + 16], w2[LD_PATH + 16], r1[LD_PATH], r2[LD_PATH];
         const char *from = n == 128 ? (const char *)a1 : at_path(a1, (const char *)a2, ab1, sizeof ab1);
         const char *to = n == 128 ? (const char *)a2 : at_path(a3, (const char *)a4, ab2, sizeof ab2);
@@ -3221,6 +3364,7 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
         return 1;
     }
     case 57: case 474: {                                   // symlink(target, path) / symlinkat(target, fd, path)
+        nolink_forget();                                   // (folders known missing may be there now)
         char ab[LD_PATH], wp[LD_PATH + 16];
         const char *target = (const char *)a1;
         const char *p = n == 474 ? at_path(a2, (const char *)a3, ab, sizeof ab) : (const char *)a2;
@@ -3238,6 +3382,7 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
         return 1;
     }
     case 9: case 471: {                                    // link(from, to) / linkat(ffd, from, tfd, to, flag): hard link
+        nolink_forget();                                   // (folders known missing may be there now)
         char ab1[LD_PATH], ab2[LD_PATH], w1[LD_PATH], w2[LD_PATH], fl1[LD_PATH];
         const char *from = n == 9 ? (const char *)a1 : at_path(a1, (const char *)a2, ab1, sizeof ab1);
         const char *to = n == 9 ? (const char *)a2 : at_path(a3, (const char *)a4, ab2, sizeof ab2);

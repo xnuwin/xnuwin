@@ -16,9 +16,9 @@
 #                           xnuwin-server on /System/Cryptexes/OS
 #   .bootstrap\             the installer's ramdisk: loose libraries for the two jobs that
 #                           cannot use the shared cache (building the cryptex, decoding it)
-# Needs about 40 GB free while it runs (about 20 GB after), and symlinks for the data
-# volume: Windows' Developer Mode (Settings > System > For developers). Each step is skipped when its
-# result is there already, so a run that stopped can be started again.
+# Needs about 40 GB free while it runs (about 20 GB after). macOS's symlinks become Windows symlinks
+# where Windows allows them (Developer Mode), else xnuwin's own links (XNUWIN_LINKS=shim: always those).
+# Each step is skipped when its result is there already, so a run that stopped can be started again.
 param(
     [string]$Installer = "$env:USERPROFILE\Downloads\InstallAssistant.pkg",
     [string]$Root = "$env:USERPROFILE\.macos",
@@ -45,8 +45,8 @@ New-Item -ItemType Directory -Force $Root, $work | Out-Null
 $probe = "$work\symlink-probe"
 Remove-Item $probe -Force -ErrorAction SilentlyContinue
 cmd /c mklink "$probe" "nowhere" 2>&1 | Out-Null
-if (-not (Test-Path $probe -PathType Leaf) -and -not (Get-Item $probe -Force -ErrorAction SilentlyContinue)) {
-    throw "Windows does not let this account make symlinks: turn on Developer Mode (Settings > System > For developers)"
+if ($env:XNUWIN_LINKS -eq 'shim' -or (-not (Test-Path $probe -PathType Leaf) -and -not (Get-Item $probe -Force -ErrorAction SilentlyContinue))) {
+    Write-Host "macOS's symlinks in the root: as xnuwin's own links (Windows symlinks need Developer Mode; either works)"
 }
 Remove-Item $probe -Force -ErrorAction SilentlyContinue
 $drive = Get-PSDrive -Name $Root.Substring(0, 1)

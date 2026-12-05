@@ -24,16 +24,30 @@ what works, what doesn't yet, and why.
 
 xnuwin is a user-mode shim: every macOS process is an ordinary Windows process running as you, and the kernel's
 part is done in that process and in a server beside it. Nothing is installed into Windows: no driver, no service, no
-administrator rights to run it. (Only Developer Mode, turned on once, takes an administrator: the installer makes a
-few Windows symlinks in the macOS root.) Removing it is deleting two folders.
+administrator rights, not even Developer Mode. Removing it is deleting two folders.
 
 A kernel driver could catch macOS system calls directly, but Windows loads only drivers signed through Microsoft, so
 it would be a project in itself, and a driver bug takes the whole machine down. The shim is lighter and easier to
 try. A signed driver may come later, to let macOS programs run with no changes made to their code in memory.
 
+## Compared with a virtual machine
+
+- **The CPU:** macOS code runs directly on the processor, as it would on an Intel Mac: no emulation, no hypervisor.
+  Every macOS thread is a Windows thread, which Windows schedules on all cores along with everything else.
+- **Memory:** nothing is set aside for a guest. Each macOS process takes what it uses and gives it back when it
+  exits. Apple's shared libraries (the dyld shared cache, several GB) are mapped once and shared by every macOS
+  process, as on a Mac, and Windows pages them in only as they are used.
+- **Files:** the macOS root is a folder on your disk. The files macOS programs write (in your macOS home folder, for
+  example) are ordinary Windows files.
+- **Windows:** each macOS window is a Windows window, on the taskbar and in Alt+Tab, beside your other apps.
+- **The costs:** each macOS process is a whole Windows process; a desktop session runs about 130 of them, 4 to 6 GB
+  in all. There is no macOS kernel, so nothing that needs a kernel extension or a driver of its own works, and
+  graphics are drawn by the CPU for now.
+
 ## Requirements
 
-- Windows 11 x64, with Developer Mode on (Settings > System > For developers: the root has a few symlinks)
+- Windows 11 x64. Developer Mode is optional: with it, macOS's symlinks in the root are Windows symlinks; without it
+  they are xnuwin's own links, which xnuwin follows itself. Both work the same.
 - macOS Sequoia's `InstallAssistant.pkg`, from Apple (about 15 GB). It must be Sequoia (macOS 15), the last macOS
   for Intel Macs.
 - About 40 GB of free disk while installing (20 GB after), and 16 GB of RAM or more: a desktop session takes about
