@@ -66,7 +66,9 @@ static appicon *icon_of(int pid, const char *owner, HWND h) {
 }
 
 // the taskbar's identity for an app's windows: "xnuwin.<owner name>", so its windows group as that app, apart from
-// other apps' (all are xnuwin-display's windows) and with its icon
+// other apps' (all are xnuwin-display's windows) and with its icon. Its name ("Safari - 1 running window", not
+// "xnuwin-display.exe") is the relaunch display name, which Windows takes only with a relaunch command; a pinned
+// button can't start a macOS app yet, so pinning is turned off and the command is only this program.
 static void set_app_id(HWND h, const char *owner) {
     static HRESULT (WINAPI *get_store)(HWND, REFIID, void **);
     if (!get_store) {
@@ -81,10 +83,25 @@ static void set_app_id(HWND h, const char *owner) {
     for (const char *c = owner; *c && n < 127; c++)   // letters and digits (an AppUserModelID has no spaces)
         if ((*c >= 'A' && *c <= 'Z') || (*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9')) id[n++] = (WCHAR)*c;
     id[n] = 0;
+    static const PROPERTYKEY key_cmd  = { { 0x9F4C2855, 0x9F79, 0x4B39, { 0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3 } }, 2 };
+    static const PROPERTYKEY key_name = { { 0x9F4C2855, 0x9F79, 0x4B39, { 0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3 } }, 4 };
+    static const PROPERTYKEY key_nopin = { { 0x9F4C2855, 0x9F79, 0x4B39, { 0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3 } }, 9 };
+    WCHAR name[128], cmd[MAX_PATH + 2];
+    if (!MultiByteToWideChar(CP_UTF8, 0, owner, -1, name, 128)) name[0] = 0;
+    cmd[0] = L'"';
+    DWORD k = GetModuleFileNameW(NULL, cmd + 1, MAX_PATH);
+    cmd[k + 1] = L'"'; cmd[k + 2] = 0;
     IPropertyStore *ps = NULL;
     if (FAILED(get_store(h, &iid_store, (void **)&ps)) || !ps) return;
     PROPVARIANT v;
     memset(&v, 0, sizeof v);
+    if (name[0]) {
+        v.vt = VT_LPWSTR; v.pwszVal = cmd;   IPropertyStore_SetValue(ps, &key_cmd, &v);
+        v.vt = VT_LPWSTR; v.pwszVal = name;  IPropertyStore_SetValue(ps, &key_name, &v);
+        memset(&v, 0, sizeof v);
+        v.vt = VT_BOOL; v.boolVal = VARIANT_TRUE; IPropertyStore_SetValue(ps, &key_nopin, &v);
+        memset(&v, 0, sizeof v);
+    }
     v.vt = VT_LPWSTR; v.pwszVal = id;
     IPropertyStore_SetValue(ps, &key_id, &v);
     IPropertyStore_Commit(ps);
