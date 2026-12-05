@@ -1,0 +1,10 @@
+--- !tapi-tbd
+# Link-time stand-in for /usr/lib/libSystem.B.dylib (no symbols: they bind at load time, -undefined dynamic_lookup)
+tbd-version:     4
+targets:         [ x86_64-macos ]
+install-name:    '/usr/lib/libSystem.B.dylib'
+current-version: 1351
+exports:
+  - targets:     [ x86_64-macos ]
+    symbols:     [ dyld_stub_binder ]
+...

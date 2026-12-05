@@ -1,8 +1,11 @@
-# Builds xnuwin and, for a tag v*, publishes the release zip as that tag's GitHub release (made if missing).
-# Started by pushing a tag (git tag v0.1.0 && git push origin v0.1.0), or by hand (Actions > release > Run workflow:
-# a build check only; the zip is kept as the run's artifact, nothing is published).
-# The build is the same command as a local one: build.sh and release.sh in the mstorsjo/llvm-mingw image, named by
-# its digest so every build uses the same compilers.
+# Builds xnuwin and its GPU part and, for a tag v*, publishes them as that tag's GitHub release (made if missing):
+#   xnuwin-<tag>-windows-x64.zip                   xnuwin (MIT)
+#   xnuwin-gpu-<tag>-windows-x64.zip               Metal on the PC's GPU, a separate download (part GPL: gpu/LICENSE)
+#   xnuwin-gpu-<tag>-source-metal2vulkan.tar.gz    the source of the GPL code in it, as the GPL asks
+# and a .sha256 for each zip. Started by pushing a tag (git tag v0.1.0 && git push origin v0.1.0), or by hand
+# (Actions > release > Run workflow: a build check only; the zips are kept as the run's artifact).
+# The builds are the same commands as local ones: build.sh and release.sh in the mstorsjo/llvm-mingw image (named by
+# its digest, so every build uses the same compilers), and gpu/'s bridge in its Rust image (gpu/docker).
 name: release
 on:
   push:
@@ -10,25 +13,39 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write                       # to make the release and attach the zip
+  contents: write                       # to make the release and attach the files
 
 jobs:
   release:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 60
     env:
       IMAGE: mstorsjo/llvm-mingw@sha256:7b8c46ceb9a469e9fd93678d59294bf3a8e518f1fb5f92555eb1f7bf1bf695d7
     steps:
       - uses: actions/checkout@v4
 
-      - name: build and pack
+      - name: version
         run: |
           version=${GITHUB_REF_NAME}
           case "$GITHUB_REF" in refs/tags/v*) ;; *) version=dev-$(git rev-parse --short HEAD) ;; esac
-          docker run --rm -v "$PWD:/src" -w /src "$IMAGE" sh -c "sh build.sh && sh release.sh $version"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: build and pack xnuwin
+        run: docker run --rm -v "$PWD:/src" -w /src "$IMAGE" sh -c "sh build.sh && sh release.sh $VERSION"
+
+      - name: build the GPU part's bridge (Rust, metal2vulkan)
+        run: |
+          docker build -t xnuwin-gpu-rust -f gpu/docker/rust.Dockerfile gpu/docker
+          mkdir -p "$RUNNER_TEMP/work"
+          docker run --rm -v "$PWD/gpu:/src" -v "$RUNNER_TEMP/work:/work" -w /src xnuwin-gpu-rust sh scripts/build-bridge.sh
+
+      - name: build and pack the GPU part
+        run: |
+          docker run --rm -v "$PWD/gpu:/src" -w /src "$IMAGE" sh build.sh
+          docker run --rm -v "$PWD:/src" -w /src "$IMAGE" sh gpu/release.sh "$VERSION"
           ls -l out/release
 
-      - name: keep the zip with the run
+      - name: keep the zips with the run
         uses: actions/upload-artifact@v4
         with:
           name: xnuwin-windows-x64
@@ -42,6 +59,6 @@ jobs:
           tag="$GITHUB_REF_NAME"
           if ! gh release view "$tag" >/dev/null 2>&1; then
             pre=; case "$tag" in v0.*|*-*) pre=--prerelease ;; esac
-            gh release create "$tag" $pre --verify-tag --title "xnuwin $tag" --notes "Windows x64. Unzip, then run tools\install-macos.ps1 with your own copy of the macOS Sequoia installer (InstallAssistant.pkg): see README.md. No Apple files are included."
+            gh release create "$tag" $pre --verify-tag --title "xnuwin $tag" --notes "Windows x64. Unzip xnuwin-$tag-windows-x64.zip, then run tools\\install-macos.ps1 with your own copy of the macOS Sequoia installer (InstallAssistant.pkg): see README.md. No Apple files are included. Optional: xnuwin-gpu-$tag-windows-x64.zip adds Metal on the PC's GPU (unzip it into the same folder, then run tools\\install-gpu.ps1; see gpu/README.md). Part of it is GPL-2.0-or-later code (metal2vulkan), whose source is xnuwin-gpu-$tag-source-metal2vulkan.tar.gz; the rest of xnuwin is MIT."
           fi
-          gh release upload "$tag" out/release/*.zip out/release/*.zip.sha256 --clobber
+          gh release upload "$tag" out/release/*.zip out/release/*.zip.sha256 out/release/xnuwin-gpu-*-source-metal2vulkan.tar.gz --clobber

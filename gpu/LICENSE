@@ -1,0 +1,21 @@
+xnuwin's GPU part (this folder): two licences
+
+1. Everything in this folder except bridge/ (the Metal plugin in metal/, the tests in test/, the build scripts and
+   Docker files) is under the MIT license, as the rest of xnuwin: see ../LICENSE.
+   Copyright (c) 2026 the xnuwin authors
+
+2. bridge/ is under the GNU General Public License, version 2 or (at your option) any later version
+   (GPL-2.0-or-later). It is a small C API over metal2vulkan (https://github.com/steelbrain/metal2vulkan), which is
+   licensed GPL-2.0-or-later OR LGPL-3.0-or-later, and is built together with it into one library,
+   libxnuwin_m2v.dylib, which is therefore distributed under GPL-2.0-or-later.
+
+   The library is in the GPU download (gpu/out/XnuwinMetal.bundle/Contents/Frameworks/libxnuwin_m2v.dylib), with
+   metal2vulkan's licence texts (gpu/out/licenses/metal2vulkan/, among them the GPL-2.0's). Its complete source is:
+   bridge/ in this repository, at the release's tag, and metal2vulkan at the revision gpu/scripts/fetch.sh names,
+   which each release also carries as xnuwin-gpu-<version>-source-metal2vulkan.tar.gz.
+
+The Metal plugin loads that library at run time. The MIT license is compatible with the GPL: the plugin and the
+library together may be used and passed on under the GPL's terms.
+
+Nothing here is Apple's: the plugin and the tests build against a text list of symbol names (libSystem.tbd), and at
+run time use Apple's own libraries and Metal compiler from the user's own macOS root.

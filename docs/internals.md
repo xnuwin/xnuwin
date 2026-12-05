@@ -457,14 +457,14 @@ Windows' own Vulkan driver (`vulkan-1.dll`), with no protocol or copies in betwe
   or anywhere when System Integrity Protection allows an unrestricted file system. SIP's configuration
   (`csr-active-config`, which `csrutil` sets in a Mac's NVRAM) is the hex number in the root's
   `/Library/Xnuwin/csr-active-config`, else none: `csrctl` checks against it. The plugin itself, which runs Metal on
-  the Windows GPU through Vulkan, is not part of xnuwin: it is the xnuwin-gpu repository. With it, on that machine,
+  the Windows GPU through Vulkan, is in `gpu/` (a separate download: gpu/README.md). With it, on that machine,
   `MTLCreateSystemDefaultDevice()` returns the NVIDIA RTX 4070 Laptop GPU, and a Metal compute kernel compiled from
   source runs on it (metal2vulkan's runtime as macOS code; its Vulkan calls go to `vulkan-1.dll` by host calls).
 - **IOKit's asynchronous method call** (`io_connect_async_method`, routine 2866): the same call as
   `io_connect_method`, with a wake port and reference for a later completion (none of the methods here sends one yet).
   It answered MIG_BAD_ID before, and IOSurface's shared events (`IOSurfaceSharedEventAddEventListener`, which
   CAMetalLayer uses) failed with it.
-- **Where an AppKit app with a Metal layer stands** (xnuwin-gpu's `test/mtlwin`, in a lean desktop): its window shows,
+- **Where an AppKit app with a Metal layer stands** (`gpu/test/mtlwin.c`, in a lean desktop): its window shows,
   with the menu bar, and the rotating triangle it draws shows in it, frame after frame. AppKit's launch waits for ever
   for WindowServer's `GetSessionPort` (29010) when WindowServer is started by the app's own lookup; asking for
   WindowServer first, as `out\crash\app-run.ps1` does, avoids it. QuartzCore's "(scheduled)" abort in

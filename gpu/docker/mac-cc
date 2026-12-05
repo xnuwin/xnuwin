@@ -1,0 +1,6 @@
+#!/bin/sh
+# rustc's linker for x86_64-apple-darwin without an SDK: clang driving lld's Mach-O linker. Libraries rustc names
+# (-lSystem, -lc, -liconv...) are text stubs in /opt/mac-stubs, all libSystem; every symbol binds by name when the
+# dylib is loaded (-undefined dynamic_lookup), in the macOS process that already has libSystem.
+exec clang -target x86_64-apple-macos13 -fuse-ld=lld -nostdlib -L/opt/mac-stubs \
+    -Wl,-undefined,dynamic_lookup -Wl,-platform_version,macos,13.0,13.0 "$@"

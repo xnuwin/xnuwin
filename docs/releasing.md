@@ -13,11 +13,20 @@ git tag v0.2.0
 git push origin v0.2.0
 ```
 
-The pipeline (GitHub's `ubuntu-latest` runner, a couple of minutes) checks out the tag, runs the same command as a
+The pipeline (GitHub's `ubuntu-latest` runner; the GPU part's Rust build makes it take longer) checks out the tag, runs the same command as a
 local build (`build.sh` and `release.sh v0.2.0` in the `mstorsjo/llvm-mingw` image), makes the release for the tag if
 there is none (a pre-release for `v0.*` and tags with a `-`), and attaches `xnuwin-v0.2.0-windows-x64.zip` and its
 `.sha256`. Edit the release's notes on GitHub afterwards. Run by hand (Actions > release > Run workflow), it only
 builds, and keeps the zip with the run: a check that the pipeline still works.
+
+## The GPU download
+
+The same run also builds `gpu/` (see [gpu/README.md](../gpu/README.md)): the Rust image (`gpu/docker`), the bridge
+with metal2vulkan in it (`gpu/scripts/build-bridge.sh`), the plugin and tests (`gpu/build.sh`), and packs them with
+`gpu/release.sh` as `xnuwin-gpu-v0.2.0-windows-x64.zip` (unzipped into the same folder as the main zip), with its
+`.sha256`. The bridge is GPL-2.0-or-later, built with metal2vulkan: so the release also carries the exact source it
+was built from, `xnuwin-gpu-v0.2.0-source-metal2vulkan.tar.gz` (about 300 MB), as the GPL asks of whoever passes the
+binary on. The main zip has none of it and stays MIT.
 
 ## The same, by hand
 

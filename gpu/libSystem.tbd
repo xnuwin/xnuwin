@@ -1,0 +1,13 @@
+--- !tapi-tbd
+# Link-time stand-in for Apple's /usr/lib/libSystem.B.dylib, so these programs build without any Apple files.
+# Only the symbols they use are listed; at run time dyld binds them in Apple's real libSystem.
+tbd-version:     4
+targets:         [ x86_64-macos ]
+install-name:    '/usr/lib/libSystem.B.dylib'
+current-version: 1351
+exports:
+  - targets:     [ x86_64-macos ]
+    symbols:     [ dyld_stub_binder, _printf, _write, _getenv, _setenv, _strcmp, _dlopen, _dlsym, _dlerror,
+                   _strlen, _snprintf, _calloc, _free, _memcpy, _memset, _mprotect, _strstr, _dladdr, _malloc, _pthread_create, _pthread_join, _pthread_attr_init,
+                   _pthread_attr_setstacksize, ___bzero, __NSConcreteGlobalBlock, _mmap, _open, _close, _usleep, _atoi, _setvbuf, ___stdoutp, _exit, _dup2, _mach_absolute_time ]
+...

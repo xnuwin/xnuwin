@@ -28,13 +28,19 @@ what works, what doesn't yet, and why.
 
 ## 3D and Metal
 
-Windows are drawn by the CPU today, as WindowServer does on a Mac without a usable GPU. The groundwork for the GPU is
-in place: a macOS process is a Windows process, so macOS code can call Windows' own Vulkan driver directly, in the
-same address space and with the same memory, with no protocol or copies in between (`test/vkhost.c` fills a buffer
-on the GPU that way). That is the way to Apple's Metal: a Metal plugin whose device runs on Vulkan, and xnuwin
-already publishes the GPU to Metal as a Mac's kernel would. The plugin is being developed separately and is not part
-of this release; with it, Metal finds the PC's GPU (an NVIDIA RTX 4070 in testing), compute kernels run on it, and an
-AppKit app's Metal layer draws at 60 frames a second. See "The GPU" in [docs/internals.md](docs/internals.md).
+Windows are drawn by the CPU today, as WindowServer does on a Mac without a usable GPU. But macOS programs can use the
+PC's GPU through Apple's Metal: a macOS process is a Windows process, so macOS code can call Windows' own Vulkan
+driver directly, in the same address space and with the same memory, with no protocol or copies in between. A Metal
+plugin whose device runs on Vulkan ([gpu/](gpu/README.md), with [metal2vulkan](https://github.com/steelbrain/metal2vulkan)'s
+runtime) gives Metal the PC's GPU, as a Mac's kernel and driver would: on an NVIDIA RTX 4070, Metal finds the GPU,
+compute kernels and render pipelines run on it, and an AppKit window's Metal layer draws at the display's rate.
+
+![A Metal window under xnuwin: a triangle drawn on the PC's GPU](docs/images/metal.png)
+
+It is a separate download, `xnuwin-gpu-<version>-windows-x64.zip`, because part of it is GPL code (see
+[gpu/LICENSE](gpu/LICENSE)); unzip it into the same folder and run `tools\install-gpu.ps1`. For now a program uses
+the GPU only when it asks (`XNUWIN_METAL=1`): the system's own drawing doesn't use it yet. [gpu/README.md](gpu/README.md)
+says how to try it and what Metal can do so far.
 
 ## No driver, no admin rights
 
@@ -120,8 +126,9 @@ release zip; [docs/releasing.md](docs/releasing.md) says how a release is made.
 | `setup/`, `prep/` | the native steps of the install: Apple's archive and disk image formats, APFS, the injection index |
 | `session/` | macOS programs of our own a session needs (the login, a Spotlight stand-in), and the lean service list: [docs/session.md](docs/session.md) |
 | `helper/`, `hid/` | more of our own macOS programs: host names for Network.framework, decmpfs, keyboard and pointer |
-| `tools/` | install and uninstall, session start and stop; `tools/dev/` has the developers' helpers |
-| `.github/` | the pipeline: builds a release zip for each tag |
+| `gpu/` | Metal on the PC's GPU (a Metal plugin over Vulkan), a separate download: [gpu/README.md](gpu/README.md) |
+| `tools/` | install and uninstall (and `install-gpu.ps1`), session start and stop; `tools/dev/` has the developers' helpers |
+| `.github/` | the pipeline: builds the release zips for each tag |
 | `test/` | test programs and scripts |
 | `docs/` | how it works, notes per macOS daemon, plans |
 
@@ -131,4 +138,5 @@ xnuwin contains no Apple code and ships none: you download macOS from Apple your
 machine. Apple's macOS license allows running macOS only on Apple-branded hardware; whether your use is allowed is
 yours to check.
 
-xnuwin is released under the [MIT license](LICENSE).
+xnuwin is released under the [MIT license](LICENSE), except `gpu/bridge/`, which is GPL-2.0-or-later as the
+metal2vulkan runtime it is built with: see [gpu/LICENSE](gpu/LICENSE). That code is only in the separate GPU download.
