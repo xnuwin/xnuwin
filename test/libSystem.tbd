@@ -1,0 +1,39 @@
+--- !tapi-tbd
+# Link-time stand-in for Apple's /usr/lib/libSystem.B.dylib, so the test
+# programs build without any Apple files. Only the symbols the tests use are
+# listed; at run time dyld binds them in Apple's real libSystem (re-exported
+# from libsystem_kernel, libsystem_pthread, ...).
+tbd-version:     4
+targets:         [ x86_64-macos ]
+install-name:    '/usr/lib/libSystem.B.dylib'
+current-version: 1351
+exports:
+  - targets:     [ x86_64-macos ]
+    symbols:     [ dyld_stub_binder, _write, _read, _getpid, __exit, ___error,
+                   _mach_task_self_, _posix_spawn, _gettimeofday, _environ, __dispatch_source_type_proc, _dispatch_get_global_queue, _dispatch_source_create, _dispatch_set_context,
+                   _dispatch_source_set_event_handler_f, _dispatch_resume, _dispatch_source_cancel, _dispatch_semaphore_create,
+                   _dispatch_semaphore_wait, _dispatch_semaphore_signal, _dispatch_time, _mach_thread_self, _mach_reply_port, _mach_host_self,
+                   _mig_get_reply_port, _mach_vm_allocate, _mach_vm_deallocate,
+                   _mach_port_allocate, _mach_port_insert_right, _mach_port_deallocate, _mach_port_extract_right, _mach_port_request_notification,
+                   _mach_msg, _thread_switch, _task_get_special_port,
+                   _semaphore_create, _semaphore_destroy, _semaphore_signal,
+                   _semaphore_signal_all, _semaphore_wait, _semaphore_timedwait,
+                   _pthread_create, _pthread_join, _pthread_self, _pthread_threadid_np,
+                   _pthread_key_create, _pthread_setspecific, _pthread_getspecific,
+                   _getuid, _mach_absolute_time, _malloc, _free, _printf,
+                   _dlopen, _dlsym, _dlerror, _dladdr, _atoi, _strcmp, _strstr, _strlen, _snprintf,
+                   __dyld_image_count, __dyld_get_image_header, __dyld_get_image_name, _getsectiondata,
+                   _vfprintf, _fprintf, ___stderrp, ___stdoutp, _mprotect, _strerror,
+                   _open, _close, _lseek, _memcmp, _memcpy,
+                   _fcntl, _getpwnam, _sleep, _strncmp, _socket, _bind, _listen, _accept, _connect, _pipe, _fileport_makeport, _fileport_makefd, _fork, _waitpid, _flock, _usleep, _unlink, ___error,
+                   _pthread_mutex_lock, _pthread_mutex_unlock, _pthread_cond_wait,
+                   _pthread_cond_signal, _pthread_cond_broadcast,
+                   _pthread_cond_timedwait_relative_np,
+                   _pthread_rwlock_init, _pthread_rwlock_destroy, _pthread_rwlock_rdlock,
+                   _pthread_rwlock_wrlock, _pthread_rwlock_unlock, _pthread_rwlock_tryrdlock,
+                   _pthread_rwlock_trywrlock,
+                   _pthread_kill, _sigaction, _pthread_sigmask,
+                   _mach_port_insert_member, _mach_port_extract_member,
+                   _mk_timer_create, _mk_timer_arm, _mk_timer_cancel, _mk_timer_destroy,
+                   _bootstrap_port, _bootstrap_look_up ]
+...

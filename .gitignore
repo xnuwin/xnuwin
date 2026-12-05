@@ -1,0 +1,6 @@
+# Apple files never go in this repository (the macOS root, downloads, stages)
+apple/
+# build output
+out/
+# old Windows driver probe: binaries only
+driver/
