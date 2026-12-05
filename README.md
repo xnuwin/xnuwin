@@ -8,17 +8,33 @@ window.
 You bring macOS Sequoia's installer from Apple; xnuwin builds a macOS root from it and runs it. No Apple file is in
 this repository or needed to build it.
 
+![Safari on Windows under xnuwin, showing Wikipedia's article on Darwin](docs/images/safari.png)
+
+*Apple's Safari 18.6, unmodified, in a window of its own on Windows 11. Each macOS app gets its own taskbar button
+with its own icon:*
+
+<img src="docs/images/taskbar.png" alt="Finder, Safari and Terminal on the Windows taskbar" width="216">
+
 ## What works
 
 - **The command line:** zsh and bash (line editing, job control, signals), and the tools of a macOS install.
 - **The network:** `curl`, and NSURLSession over HTTPS (HTTP/2, certificates checked by macOS's own trustd), with
   host names from Windows.
 - **A desktop session, seamless:** Finder, Terminal and Safari as Windows windows, with keyboard and mouse. Safari
-  loads and draws web pages. Graphics are software-rendered; the GPU is reachable through Windows' Vulkan driver, the
-  groundwork for Metal.
+  loads and draws web pages.
 
 It is a research project: expect crashes and missing pieces. [docs/internals.md](docs/internals.md) says in detail
 what works, what doesn't yet, and why.
+
+## 3D and Metal
+
+Windows are drawn by the CPU today, as WindowServer does on a Mac without a usable GPU. The groundwork for the GPU is
+in place: a macOS process is a Windows process, so macOS code can call Windows' own Vulkan driver directly, in the
+same address space and with the same memory, with no protocol or copies in between (`test/vkhost.c` fills a buffer
+on the GPU that way). That is the way to Apple's Metal: a Metal plugin whose device runs on Vulkan, and xnuwin
+already publishes the GPU to Metal as a Mac's kernel would. The plugin is being developed separately and is not part
+of this release; with it, Metal finds the PC's GPU (an NVIDIA RTX 4070 in testing), compute kernels run on it, and an
+AppKit app's Metal layer draws at 60 frames a second. See "The GPU" in [docs/internals.md](docs/internals.md).
 
 ## No driver, no admin rights
 
