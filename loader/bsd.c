@@ -3012,7 +3012,7 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
         case 2: e->cloexec = (a3 & 1) != 0; return 1;      // F_SETFD
         case 3: *val = e->flags & ~O_CLOEXEC; return 1;    // F_GETFL
         case 4: e->flags = (e->flags & O_ACCMODE) | ((int)a3 & ~O_ACCMODE); return 1;   // F_SETFL
-        case 48: case 51: case 44: return 1;               // F_NOCACHE, F_FULLFSYNC, F_RDADVISE
+        case 48: case 51: case 85: case 44: return 1;               // F_NOCACHE, F_FULLFSYNC, F_RDADVISE
         case 42:                                           // F_PREALLOCATE(fstore_t *): reserve space, size unchanged
             // fstore_t: u32 fst_flags, int fst_posmode, off_t fst_offset, off_t fst_length, off_t fst_bytesalloc.
             // NTFS allocates as it writes; report the space as allocated.

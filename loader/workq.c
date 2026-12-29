@@ -51,6 +51,10 @@
 #define WQ_FLAG_THREAD_WORKLOOP       0x00400000
 
 #define PP_OVERCOMMIT     0x80000000u    // pthread_priority_t flags
+// The cooperative pool: Swift's async tasks. Its threads must be told they are of it: a plain one drains the plain
+// global queue, and the task stays where it is (WallpaperAgent stopped at a different await at each start)
+#define PP_COOPERATIVE    0x08000000u
+#define WQ_FLAG_THREAD_COOPERATIVE 0x01000000u
 #define PP_EVENT_MANAGER  0x02000000u
 #define PP_QOS_MASK       0x003fff00u
 #define THREAD_QOS_LEGACY 4
@@ -181,7 +185,7 @@ void swap_track_mac(swapblk *b);
 static SRWLOCK lock = SRWLOCK_INIT;
 static CONDITION_VARIABLE idle_cv = CONDITION_VARIABLE_INIT, timer_cv = CONDITION_VARIABLE_INIT,
                           watch_cv = CONDITION_VARIABLE_INIT, sync_cv = CONDITION_VARIABLE_INIT;
-static int req[7], req_oc[7];            // requested threads per thread QoS (1..6): plain, overcommit
+static int req[7], req_oc[7], req_co[7]; // requested threads per thread QoS (1..6): plain, overcommit, cooperative
 static int mgr_req, mgr_out, kev_out;    // event manager requested / running; a kevent thread running
 static int nthreads, idle, starting;
 static knote *knotes;                    // all of them: the workq kqueue's and every workloop's
@@ -189,7 +193,7 @@ static wloop *wloops;
 static int timer_thread;
 
 enum { W_NONE, W_WORKER, W_KEVENT, W_MANAGER, W_WORKLOOP };
-typedef struct { int kind, qos, overcommit; wloop *wl; } unit;
+typedef struct { int kind, qos, overcommit; wloop *wl; int cooperative; } unit;
 
 static int pp_qos(uint64_t pp) {
     uint32_t bits = (uint32_t)(pp & PP_QOS_MASK) >> 8;
@@ -225,7 +229,7 @@ static int pending(wloop *wl, int mgr, int *qos) {
     return any;
 }
 static unit pick(int take) {
-    unit u = { W_NONE, 0, 0, NULL };
+    unit u = { W_NONE, 0, 0, NULL, 0 };
     int q;
     if (!mgr_out && (mgr_req || pending(NULL, 1, NULL))) {
         u.kind = W_MANAGER; u.qos = 6;
@@ -244,9 +248,9 @@ static unit pick(int take) {
             return u;
         }
     for (q = 6; q >= 1; q--)
-        if (req_oc[q] || req[q]) {
-            u.kind = W_WORKER; u.qos = q; u.overcommit = req_oc[q] > 0;
-            if (take) { if (req_oc[q]) req_oc[q]--; else req[q]--; }
+        if (req_oc[q] || req_co[q] || req[q]) {
+            u.kind = W_WORKER; u.qos = q; u.overcommit = req_oc[q] > 0; u.cooperative = !u.overcommit && req_co[q] > 0;
+            if (take) { if (req_oc[q]) req_oc[q]--; else if (req_co[q]) req_co[q]--; else req[q]--; }
             return u;
         }
     return u;
@@ -254,7 +258,7 @@ static unit pick(int take) {
 static int pending_units(void) {
     int n = (!mgr_out && (mgr_req || pending(NULL, 1, NULL))) + (!kev_out && pending(NULL, 0, NULL));
     for (wloop *w = wloops; w; w = w->next) n += !w->serving && !w->owner && pending(w, 0, NULL);
-    for (int q = 1; q <= 6; q++) n += req[q] + req_oc[q];
+    for (int q = 1; q <= 6; q++) n += req[q] + req_oc[q] + req_co[q];
     return n;
 }
 
@@ -800,6 +804,7 @@ static void wq_run(void *arg) {
         if (u.kind == W_KEVENT) flags |= WQ_FLAG_THREAD_KEVENT;
         if (u.kind == W_WORKLOOP) flags |= WQ_FLAG_THREAD_KEVENT | WQ_FLAG_THREAD_WORKLOOP;
         if (u.overcommit) flags |= WQ_FLAG_THREAD_OVERCOMMIT;
+        if (u.cooperative) flags |= WQ_FLAG_THREAD_COOPERATIVE;
     }
     b->wq_used = 1;
     b->wq_kind = u.kind;
@@ -822,7 +827,7 @@ static void wq_run(void *arg) {
         uint32_t pp = (flags << 5) & 0x1000000u;                       // a kevent thread: NEEDS_UNBIND
         if (flags & WQ_FLAG_THREAD_EVENT_MANAGER) pp |= PP_EVENT_MANAGER;
         else {
-            pp |= (flags << 15) & PP_OVERCOMMIT;
+            pp |= ((flags << 15) & PP_OVERCOMMIT) | ((flags << 3) & PP_COOPERATIVE);
             uint32_t q = flags & 0xff;
             if ((flags & WQ_FLAG_THREAD_PRIO_QOS) && q >= 1 && q <= 6) { pp += 1u << (q + 7); pp |= 0xff; }
         }
@@ -904,6 +909,7 @@ int workq_syscall(swapblk *b, uint32_t n, int64_t a1, int64_t a2, int64_t a3, in
             AcquireSRWLockExclusive(&lock);
             if (pp & PP_EVENT_MANAGER) mgr_req = 1;
             else if (pp & PP_OVERCOMMIT) req_oc[pp_qos(pp)] += cnt;
+            else if (pp & PP_COOPERATIVE) req_co[pp_qos(pp)] += cnt;
             else req[pp_qos(pp)] += cnt;
             kick();
             ReleaseSRWLockExclusive(&lock);

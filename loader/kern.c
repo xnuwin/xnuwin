@@ -1382,6 +1382,10 @@ static sysret unix_syscall(swapblk *b, uint32_t n, int64_t a1, int64_t a2, int64
         // u64 main_qos, u32 tsd_offset, u32 return_to_kernel_offset, u32 mach_thread_self_offset
         // (layout to be verified against Apple's libpthread)
         if (a4 && a5 >= 28) preg.tsd_offset = *(uint32_t *)(a4 + 24);
+        // copy-out: main_qos, the main thread's pthread_priority_t, as XNU gives it (task_set_main_thread_qos): user
+        // interactive for an app, else legacy (default). Left 0, qos_class_main() said "unspecified", and BoardServices
+        // refused that ("unknown qos=0"): chronod, which draws the widgets, crashed at every start.
+        if (a4 && a5 >= 24) *(uint64_t *)(a4 + 16) = strstr(GetCommandLineA(), ".app/Contents/MacOS/") ? 0x20ff : 0x8ff;
         if (a4 && a5 >= 36) preg.mach_thread_self_offset = *(uint32_t *)(a4 + 32);
         // copy-out (the struct is packed): u64 stack_addr_hint at 36, then u32 mutex_default_policy
         // at 44. Like XNU's kern.pthread_mutex_default_policy, we ask for first-fit mutexes on
