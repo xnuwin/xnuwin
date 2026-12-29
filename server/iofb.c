@@ -5,13 +5,14 @@
 
 static HANDLE fb_sec;                  // the VRAM section: the display header, then the pixels
 static xwd_header *fb_hdr;
-static uint32_t fb_w = 1440, fb_h = 900, fb_row;
+static uint32_t fb_w = 1440, fb_h = 900, fb_row, fb_scale = 1;
 static HANDLE fb_display_proc;
 static ionode *fb_node, *fb_display;   // the framebuffer and its display in the registry
 static HANDLE fb_input_ev;             // xnuwin-display sets it after each input event it puts in the header's ring
 
 // XNUWIN_DISPLAY_MODE=WxH picks the mode (default 1440x900; with XNUWIN_SEAMLESS, the primary monitor's size in
-// pixels, so macOS's screen lies 1:1 over the Windows desktop); the HID system's screen is the same size
+// pixels, so macOS's screen lies 1:1 over the Windows desktop); the HID system's screen is the same size.
+// XNUWIN_DISPLAY_SCALE=2: a Retina screen of that many points, so twice the pixels each way (1440x900: 2880x1800)
 static void fb_mode(void) {
     if (fb_row) return;
     char v[MAX_PATH];
@@ -23,6 +24,7 @@ static void fb_mode(void) {
         unsigned w, h;
         if (sscanf(v, "%ux%u", &w, &h) == 2 && w >= 640 && h >= 480 && w <= 7680 && h <= 4320) { fb_w = w; fb_h = h; }
     }
+    if (GetEnvironmentVariableA("XNUWIN_DISPLAY_SCALE", v, sizeof v) && v[0] == '2' && fb_w <= 3840 && fb_h <= 2160) { fb_scale = 2; fb_w *= 2; fb_h *= 2; }
     fb_row = xwd_row_bytes(fb_w);
     hid_w = (int)fb_w; hid_h = (int)fb_h;
 }
@@ -452,7 +454,7 @@ static void fb_registry(void) {
     iv_add(fb->props, "IOFBProbeOptions", iv_num(1, 32));
     iv_add(fb->props, "IOFBNeedsRefresh", iv_bool(0));
     iv_add(fb->props, "IOFBCursorInfo", iv_new(IV_ARRAY));                  // no hardware cursor
-    iv_add(fb->props, "IOFBUIScale", iv_data("\x01\x00\x00\x00", 4));
+    iv_add(fb->props, "IOFBUIScale", iv_data(fb_scale == 2 ? "\x02\x00\x00\x00" : "\x01\x00\x00\x00", 4));
     iv_add(fb->props, "boot-gamma-restored", iv_data("\x00\x00\x00\x00", 4));
     iv_add(fb->props, "IONDRVFramebufferGeneration", iv_data("\x01\x00\x00\x00\x00\x00\x00\x00", 8));
     iv_add(fb->props, "IODisplayParameters", iv_new(IV_DICT));
