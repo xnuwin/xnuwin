@@ -11,7 +11,7 @@ export PATH="/tmp/ldbin:$PATH"
 # Windows side
 WIN="x86_64-w64-mingw32-clang -O2 -Wall -Wextra"
 $WIN -o out/xnuwin.exe loader/xnuwin.c loader/dyldboot.c loader/kern.c loader/bsd.c loader/inject.c \
-     loader/fork.c loader/signal.c loader/psynch.c loader/psynch_rw.c loader/pty.c loader/vfs.c loader/shreg.c loader/mem.c loader/workq.c loader/commpage.c loader/names.c loader/watch.c loader/hostcall.c loader/sock.c loader/necp.c common/inject_scan.c \
+     loader/fork.c loader/signal.c loader/psynch.c loader/psynch_rw.c loader/pty.c loader/vfs.c loader/shreg.c loader/mem.c loader/workq.c loader/commpage.c loader/names.c loader/watch.c loader/vnwatch.c loader/fsevents.c loader/hostcall.c loader/sock.c loader/necp.c common/inject_scan.c \
      -lbcrypt -lsynchronization -lpsapi -lwinmm -lws2_32                    # the shim: one per macOS process
 $WIN -o out/xnuwin-server.exe server/server.c server/vfs.c server/ondemand.c server/shreg.c server/sysvol.c server/apfs.c server/dnssd.c -ladvapi32 -luser32 -lwinmm -lws2_32   # Mach IPC, mounts, host names
 $WIN -o out/xnuwin-display.exe display/xnuwin-display.c display/seamless.c -ld3d12 -ldxgi -ldxguid -luser32 -lgdi32 -lwinmm   # the screen, or each window (seamless)

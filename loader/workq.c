@@ -19,7 +19,8 @@
 //     NOTE_WL_SYNC_WAIT blocks the caller until a NOTE_WL_SYNC_WAKE (dispatch_sync).
 //   - filters: EVFILT_USER, EVFILT_TIMER, EVFILT_MACHPORT (a watcher thread per port),
 //     EVFILT_READ / EVFILT_WRITE on fds and EVFILT_SOCK (a poller thread, every 10 ms: dispatch sources on sockets),
-//     EVFILT_WORKLOOP; memory pressure is accepted and never fires.
+//     EVFILT_VNODE on files and folders (vnwatch.c: dispatch sources on files), EVFILT_WORKLOOP; memory pressure and
+//     signals are accepted and never fire.
 
 #include "xnuwin.h"
 #include "mem.h"
@@ -72,6 +73,7 @@
 #define EVFILT_WRITE    (-2)
 #define EVFILT_SOCK     (-13)
 #define SOCK_LEVEL_NOTES 0x18c6u          // EVFILT_SOCK_LEVEL_TRIGGER_MASK: READ/WRITECLOSED, SUSPEND, RESUME, (DIS)CONNECTED
+#define EVFILT_VNODE    (-4)
 #define EVFILT_TIMER    (-7)
 #define EVFILT_MACHPORT (-8)
 #define EVFILT_USER     (-10)
@@ -157,6 +159,7 @@ typedef struct knote {
                                          // EINPROGRESS: kept until deleted with EV_ENABLE, or re-enabled (then del_ev)
     int del_ev;                          // deliver one last event with EV_DELETE (the deferred delete's end), then free
     int64_t fdata, flast; int feof, farmed;   // EVFILT_READ/WRITE/SOCK: what fired; EV_CLEAR: last delivered, not ready since
+    struct vnw *vw; uint32_t vnotes;     // EVFILT_VNODE: its watch (NULL: nothing can happen to it), what happened of what was asked
     uint32_t sdelivered;                 // EVFILT_SOCK: level-triggered notes delivered once already (XNU's kn_hook32)
 } knote;
 #define EV_DISPATCH2 (EV_DISPATCH | EV_UDATA_SPECIFIC)
@@ -288,9 +291,13 @@ static wloop *wl_find(uint64_t id, int create) {
 // ---- delivering knotes (lock held) ------------------------------------------------------
 static void port_arm(knote *k);
 static void port_unarm(knote *k);
+struct vnw *vnw_add(int64_t fd, int *err);   // vnwatch.c
+void vnw_free(struct vnw *w);
+uint32_t vnw_take(struct vnw *w, int *closed);
 static void knote_free(knote *k) {      // off the queue; a process watcher or a sync waiter frees it last
     for (knote **p = &knotes; *p; p = &(*p)->next) if (*p == k) { *p = k->next; break; }
     k->active = 0; kn_upd(k);
+    vnw_free(k->vw); k->vw = NULL;
     if (k->kev.filter == EVFILT_MACHPORT) port_unarm(k);
     if (k->watching || k->waiters) {
         if (k->pw_busy && k->pw_thread) CancelSynchronousIo(k->pw_thread);   // its watcher: stop waiting now
@@ -354,6 +361,7 @@ static int collect(wloop *wl, int mgr, kev_qos *out, int max, swapblk *b, databu
         }
         switch (k->kev.filter) {
         case EVFILT_USER: e->fflags = k->ufflags; break;
+        case EVFILT_VNODE: e->fflags = k->vnotes; break;
         case EVFILT_TIMER: e->data = k->count; k->count = 0; k->active = 0; kn_upd(k); break;
         case EVFILT_READ: case EVFILT_WRITE:   // looked at again by the poller (level-triggered unless EV_CLEAR)
             e->data = k->fdata; if (k->feof) e->flags |= EV_EOF;
@@ -393,7 +401,7 @@ static int collect(wloop *wl, int mgr, kev_qos *out, int max, swapblk *b, databu
         }
         if (k->kev.flags & EV_ONESHOT) { knote_free(k); continue; }
         if (k->kev.flags & EV_DISPATCH) k->disabled = 1;
-        if (k->kev.flags & EV_CLEAR) { k->active = 0; if (k->kev.filter == EVFILT_USER) k->ufflags = 0; }
+        if (k->kev.flags & EV_CLEAR) { k->active = 0; if (k->kev.filter == EVFILT_USER) k->ufflags = 0; k->vnotes = 0; }
         kn_upd(k);
         if (k->kev.filter == EVFILT_MACHPORT) port_arm(k);   // the next message (DISPATCH: on EV_ENABLE)
     }
@@ -540,6 +548,22 @@ static void fd_arm(knote *k) {           // lock held: added, or enabled again
     WakeConditionVariable(&fd_cv);
 }
 
+// ---- files: EVFILT_VNODE ------------------------------------------------------------------
+static int vnode_look(knote *k) {        // lock held: gathers what happened; 0: its fd was closed, and the knote is gone
+    int closed = 0;
+    if (!k->vw) return 1;
+    k->vnotes |= vnw_take(k->vw, &closed) & k->kev.fflags;
+    if (closed) { knote_free(k); return 0; }
+    if (k->vnotes && !k->active) { k->active = 1; kn_upd(k); }   // disabled: delivered on EV_ENABLE
+    return 1;
+}
+void workq_vnodes(void) {                // from vnwatch.c's thread, when something happened
+    AcquireSRWLockExclusive(&lock);
+    for (knote *k = knotes, *next; k; k = next) { next = k->next; if (k->kev.filter == EVFILT_VNODE) vnode_look(k); }
+    kick();
+    ReleaseSRWLockExclusive(&lock);
+}
+
 // ---- timers ---------------------------------------------------------------------------
 static uint64_t wall_ns(void) {
     FILETIME ft;
@@ -619,18 +643,19 @@ static int change(wloop *wl, const kev_qos *c) {    // lock held; 0 or an errno
                 k ? "existing" : "new", (unsigned long long)(k ? k->kev.udata : 0));
     }
     // accepted, and never fire here (yet): memory pressure (EVFILT_MEMORYSTATUS -14, EVFILT_VM -12),
-    // file changes (EVFILT_VNODE -4), signals (EVFILT_SIGNAL -6)
+    // signals (EVFILT_SIGNAL -6)
     // XNUWIN_NO_EVFILT_PROC=1 (debugging): process events never fire either
     static int proc_off = -1;
     if (proc_off < 0) proc_off = getenv("XNUWIN_NO_EVFILT_PROC") != NULL;
-    int inert = c->filter == -14 || c->filter == -12 || c->filter == -4 || c->filter == -6 || (proc_off && c->filter == EVFILT_PROC);
+    int inert = c->filter == -14 || c->filter == -12 || c->filter == -6 || (proc_off && c->filter == EVFILT_PROC);
     if (c->filter != EVFILT_USER && c->filter != EVFILT_TIMER && c->filter != EVFILT_MACHPORT && c->filter != EVFILT_READ && c->filter != EVFILT_WRITE && c->filter != EVFILT_SOCK &&
-        c->filter != EVFILT_WORKLOOP && c->filter != EVFILT_PROC && !inert) {
+        c->filter != EVFILT_WORKLOOP && c->filter != EVFILT_PROC && c->filter != EVFILT_VNODE && !inert) {
         static unsigned char seen[32];
         int f = -c->filter & 31;
         if (!seen[f]++) VLOG("kevent: filter %d not supported yet\n", c->filter);
         return D_ENOTSUP;
     }
+    if (k && c->filter == EVFILT_VNODE && !vnode_look(k)) k = NULL;   // an earlier fd's, of the same number
     int wlf = c->filter == EVFILT_WORKLOOP;
     // A synchronous drainer's end comes first, even with a stale state: refused, it would keep the workloop
     // from ever getting a thread again.
@@ -668,8 +693,14 @@ static int change(wloop *wl, const kev_qos *c) {    // lock held; 0 or an errno
             if ((r & 0xff) == 3) return 3;
             if ((r & 0xff) == 1) pseen = (uint64_t)r >> 8;
         }
+        struct vnw *vw = NULL;
+        if (c->filter == EVFILT_VNODE) {
+            int ve = 0;
+            vw = vnw_add((int64_t)c->ident, &ve);
+            if (ve) return ve;
+        }
         k = calloc(1, sizeof *k);
-        k->pseen = pseen;
+        k->pseen = pseen; k->vw = vw;
         k->kev = *c;
         k->wl = wl;
         k->next = knotes; knotes = k;
@@ -681,6 +712,7 @@ static int change(wloop *wl, const kev_qos *c) {    // lock held; 0 or an errno
     } else if (c->flags & EV_ADD) {      // modify
         k->kev.udata = c->udata; k->kev.qos = c->qos; k->kev.flags = c->flags;
         if (c->filter != EVFILT_USER) { k->kev.fflags = c->fflags; k->kev.data = c->data; }
+        if (c->filter == EVFILT_VNODE && !(k->vnotes &= c->fflags)) k->active = 0;
         memcpy(k->kev.ext, c->ext, sizeof c->ext);
     }
     if (c->flags & EV_DISABLE) k->disabled = 1;

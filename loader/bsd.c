@@ -191,7 +191,9 @@ static void fd_copy(fdent *dst, const fdent *src) {
     else {
         extern void bsd_kq_retain(struct kqueue_s *);
         if (src->kind == FD_KQUEUE) bsd_kq_retain(src->kq);   // one queue for both
-        dst->priv = NULL;                                  // (a dup'd NECP fd starts with no clients)
+        if (src->kind == FD_FSESTREAM) fse_retain(src->priv);   // one stream for both
+        else dst->priv = NULL;                             // (a dup'd NECP fd starts with no clients)
+        dst->vgen = 0;                                     // a watch is on one fd: a dup's close doesn't end it
         DuplicateHandle(GetCurrentProcess(), src->h, GetCurrentProcess(), &dst->h, 0, FALSE, DUPLICATE_SAME_ACCESS);
     }
     dst->path = src->path ? _strdup(src->path) : NULL;
@@ -363,6 +365,13 @@ static void win_path(const char *p, char *out, size_t n) {
     if (p[0] == '/' && bsd_data_path(p)) {                 // /System/Volumes/Data/x: /x (and the volume itself: the root)
         p += 20;
         if (!*p) { snprintf(out, n, "%s", root); return; }
+    } else if (!strncmp(p, "/.fseventsd", 11) && (!p[11] || p[11] == '/')) {
+        // The Data volume's own (no firmlink leads to it): / has none. fseventsd finds one on another device than /'s, and
+        // starts no log for / at all: nobody heard of a change, and FSEventStreamStart waited 10 s and failed. Without it,
+        // it keeps /'s in /private/var/db/fseventsd, as on a Mac.
+        snprintf(out, n, "%s\\.not-in-root%s", root, p);
+        for (char *c = out; *c; c++) if (*c == '/') *c = '\\';
+        return;
     }
     if (p[0] == '/' && shim_links_root()) p = mid_links(p, m, sizeof m);
     if (p[0] == '/') snprintf(out, n, "%s%s", root, p);
@@ -688,6 +697,8 @@ static int xa_set(const char *wp, const char *name, const void *buf, uint64_t si
         if (h == INVALID_HANDLE_VALUE) r = GetLastError() == ERROR_ACCESS_DENIED ? 1 : 5;
         else {
             DWORD put = 0;
+            FILETIME keep = { 0xFFFFFFFF, 0xFFFFFFFF };        // the file's dates stay as they are
+            SetFileTime(h, NULL, &keep, &keep);
             if (size && !WriteFile(h, buf, (DWORD)size, &put, NULL)) r = 5;
             CloseHandle(h);
         }
@@ -700,6 +711,14 @@ static int xa_remove(const char *wp, const char *name) {        // errno
     if (!s) return 22;
     int r = DeleteFileW(s) ? 0 : GetLastError() == ERROR_ACCESS_DENIED ? 1 : 93;
     free(s);
+    if (!r) {                                                  // Windows tells nobody of it: file watches hear of this
+        WCHAR *w = wide_long(wp);                              // when the date it has is set again
+        HANDLE h = CreateFileW(w, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        FILETIME ft;
+        if (h != INVALID_HANDLE_VALUE) { if (GetFileTime(h, NULL, NULL, &ft)) SetFileTime(h, NULL, NULL, &ft); CloseHandle(h); }
+        free(w);
+    }
     return r;
 }
 static int xa_list(const char *wp, char *buf, uint64_t size, int64_t *val) {   // errno; names, each with its NUL
@@ -735,7 +754,7 @@ static void fill_stat(d_stat64 *st, BY_HANDLE_FILE_INFORMATION *fi, const char *
     if (kind == FD_CONSOLE || kind == FD_NULL || kind == FD_FSEVENTS) {
         st->st_mode = S_IFCHR | 0666; st->st_rdev = kind == FD_NULL ? 0x3000002 : kind == FD_FSEVENTS ? 0x10000000 : 0x4000000; return;
     }
-    if (kind == FD_PIPE) { st->st_mode = S_IFIFO | 0600; return; }
+    if (kind == FD_PIPE || kind == FD_FSESTREAM) { st->st_mode = S_IFIFO | 0600; return; }
     if (kind == FD_SOCKET) { st->st_mode = 0140000 | 0666; return; }   // S_IFSOCK
     int dir = fi->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY;
     st->st_mode = dir ? (S_IFDIR | 0755) : (S_IFREG | ((wp && looks_executable(wp)) ? 0755 : 0644));
@@ -1042,10 +1061,12 @@ static int fcntl_lock(fdent *e, int cmd, uint8_t *fl, int *err) {
 }
 
 static void fd_close(fdent *e) {
+    if (e->vgen) vnw_fd_closed(e->vgen);
     locks_on_close(e);
     if (e->kind == FD_VFS) { vfs_release(e->vn); e->h = NULL; }
     if (e->kind == FD_SOCKET && e - fds > 2) sock_close(e);
     if (e->kind == FD_NECP) { necp_free(e->priv); e->priv = NULL; }
+    if (e->kind == FD_FSESTREAM) { fse_close(e->priv); e->priv = NULL; }
     if (e->kind == FD_KQUEUE) { extern void bsd_kq_release(struct kqueue_s *); bsd_kq_release(e->kq); e->kq = NULL; }
     if (e->h && e->h != INVALID_HANDLE_VALUE && e - fds > 2) CloseHandle(e->h);
     free(e->path); free(e->mac_path);
@@ -2456,6 +2477,7 @@ static int fd_readable(fdent *e) {
         return GetNumberOfConsoleInputEvents(e->h, &k) && k > 0;
     }
     case FD_FSEVENTS: return 0;
+    case FD_FSESTREAM: return fse_pending(e->priv) > 0;
     case FD_SOCKET: return sock_ready(e) & 1;
     case FD_NECP: return necp_readable(e);
     default: return 1;
@@ -2547,13 +2569,15 @@ static int64_t do_poll(d_pollfd *p, uint32_t n, int64_t ms, int *err) {
 
 // ---- kqueue ----------------------------------------------------------------------------------
 // A kqueue fd's knotes, checked as select's fds are: on each kevent wait, every 10 ms (a signal ends the wait).
-// Filters that fire: EVFILT_READ and EVFILT_WRITE on sockets, pipes, ptys, the console and files, and EVFILT_TIMER.
-// Others are kept and never fire, as before (securityd's audit pipe monitor, vnode watches). EV_CLEAR fires on a
+// Filters that fire: EVFILT_READ and EVFILT_WRITE on sockets, pipes, ptys, the console and files, EVFILT_TIMER, and
+// EVFILT_VNODE on files and folders (vnwatch.c; libuv's fs.watch). EVFILT_USER here, EVFILT_PROC and EVFILT_SIGNAL are
+// kept and never fire, as before, and so do vnode watches of anything else (securityd's audit pipe monitor). EV_CLEAR fires on a
 // change (not ready -> ready, or a new amount of data); EV_ONESHOT and EV_DISPATCH as XNU. libdispatch's own
 // kevents (kevent_qos on the workq) are workq.c's.
 #define EVFILT_READ_  (-1)
 #define EVFILT_WRITE_ (-2)
 #define EVFILT_TIMER_ (-7)
+#define EVFILT_VNODE_ (-4)
 #define EV_ADD 0x1
 #define EV_DELETE 0x2
 #define EV_ENABLE 0x4
@@ -2568,6 +2592,7 @@ typedef struct {
     uint64_t ident; int16_t filter; uint16_t flags; uint32_t fflags; int64_t data; uint64_t udata; uint64_t ext[2];
     int off, armed; int64_t last;            // disabled; EV_CLEAR: fired since it was last not ready, and with what
     ULONGLONG due, period;                   // EVFILT_TIMER, in ms
+    vnw *vw; uint32_t notes;                 // EVFILT_VNODE: its watch (NULL: nothing can happen), what happened of what was asked
 } knote_t;
 struct kqueue_s { SRWLOCK l; LONG refs; int n, cap; knote_t *k; };
 static kqueue_t *kq_get(fdent *e) {
@@ -2576,7 +2601,10 @@ static kqueue_t *kq_get(fdent *e) {
 }
 void bsd_kq_retain(kqueue_t *q) { if (q) InterlockedIncrement(&q->refs); }
 void bsd_kq_release(kqueue_t *q) {
-    if (q && InterlockedDecrement(&q->refs) == 0) { free(q->k); free(q); }
+    if (q && InterlockedDecrement(&q->refs) == 0) {
+        for (int i = 0; i < q->n; i++) vnw_free(q->k[i].vw);
+        free(q->k); free(q);
+    }
 }
 
 // Is the knote's fd ready (1), and its data and EOF
@@ -2617,8 +2645,17 @@ int bsd_fd_event(int64_t fd, int filter, int64_t *data, int *eof) {
         return *data > 0;
     }
     case FD_PTM: case FD_PTS: case FD_CONSOLE: case FD_NECP: if (fd_readable(t)) { *data = 1; return 1; } return 0;
+    case FD_FSESTREAM: return (*data = fse_pending(t->priv)) > 0;
     default: return 0;
     }
+}
+
+static void kn_drop(kqueue_t *q, int i) { vnw_free(q->k[i].vw); q->k[i] = q->k[--q->n]; }
+// EVFILT_VNODE: gathers what happened; 0 if the fd was closed (the knote goes, as XNU)
+static int kn_vnode(knote_t *k) {
+    int closed = 0;
+    if (k->vw) k->notes |= vnw_take(k->vw, &closed) & k->fflags;
+    return !closed;
 }
 
 static int kq_change(kqueue_t *q, const uint8_t *c) {   // 0, or an errno
@@ -2627,14 +2664,21 @@ static int kq_change(kqueue_t *q, const uint8_t *c) {   // 0, or an errno
     in.fflags = *(const uint32_t *)(c + 12); in.data = *(const int64_t *)(c + 16); in.udata = *(const uint64_t *)(c + 24);
     int i;
     for (i = 0; i < q->n; i++) if (q->k[i].ident == in.ident && q->k[i].filter == in.filter) break;
+    if (i < q->n && in.filter == EVFILT_VNODE_ && !kn_vnode(&q->k[i])) { kn_drop(q, i); i = q->n; }   // an earlier fd's
     if (in.flags & EV_DELETE) {
         if (i == q->n) return D_ENOENT;
-        q->k[i] = q->k[--q->n];
+        kn_drop(q, i);
         return 0;
     }
     if ((in.filter == EVFILT_READ_ || in.filter == EVFILT_WRITE_) && !fd_get((int64_t)in.ident)) return D_EBADF;
-    if (i == q->n) {
+    int had = i < q->n;
+    if (!had) {
         if (!(in.flags & EV_ADD)) return D_ENOENT;
+        if (in.filter == EVFILT_VNODE_) {
+            int ve = 0;
+            in.vw = vnw_add((int64_t)in.ident, &ve);
+            if (ve) return ve;
+        }
         if (q->n == q->cap) { q->cap = q->cap ? q->cap * 2 : 8; q->k = realloc(q->k, q->cap * sizeof *q->k); }
         q->n++;
     } else if (!(in.flags & EV_ADD)) {                     // EV_ENABLE / EV_DISABLE of one that is there
@@ -2643,6 +2687,7 @@ static int kq_change(kqueue_t *q, const uint8_t *c) {   // 0, or an errno
         return 0;
     }
     knote_t *k = &q->k[i];
+    if (had) { in.vw = k->vw; in.notes = k->notes & in.fflags; }   // changed: its watch goes on
     *k = in;
     k->armed = 1; k->last = -1;
     k->off = (in.flags & EV_DISABLE) != 0;
@@ -2661,21 +2706,29 @@ static int kq_scan(kqueue_t *q, uint8_t *ev, int nev, int stride) {
     int c = 0;
     for (int i = 0; i < q->n && c < nev; i++) {
         knote_t *k = &q->k[i];
-        if (k->off) continue;
-        if (k->filter != EVFILT_TIMER_ && k->filter != EVFILT_READ_ && k->filter != EVFILT_WRITE_) continue;
-        if (k->filter != EVFILT_TIMER_ && !fd_get((int64_t)k->ident)) { q->k[i--] = q->k[--q->n]; continue; }   // closed: gone, as XNU
-        int64_t data; int eof;
-        if (!kn_ready(k, &data, &eof)) { k->armed = 1; continue; }
-        if ((k->flags & EV_CLEAR) && k->filter != EVFILT_TIMER_ && !k->armed && data == k->last) continue;
-        k->armed = 0; k->last = data;
+        int64_t data = 0; int eof = 0;
+        uint32_t fflags = k->fflags;
+        if (k->filter == EVFILT_VNODE_) {
+            if (!kn_vnode(k)) { kn_drop(q, i--); continue; }
+            if (k->off || !k->notes) continue;
+            fflags = k->notes;
+            if (k->flags & EV_CLEAR) k->notes = 0;         // without it, it stays: the same again next time, as XNU
+        } else {
+            if (k->off) continue;
+            if (k->filter != EVFILT_TIMER_ && k->filter != EVFILT_READ_ && k->filter != EVFILT_WRITE_) continue;
+            if (k->filter != EVFILT_TIMER_ && !fd_get((int64_t)k->ident)) { q->k[i--] = q->k[--q->n]; continue; }   // closed: gone, as XNU
+            if (!kn_ready(k, &data, &eof)) { k->armed = 1; continue; }
+            if ((k->flags & EV_CLEAR) && k->filter != EVFILT_TIMER_ && !k->armed && data == k->last) continue;
+            k->armed = 0; k->last = data;
+        }
         uint8_t *o = ev + (size_t)c * stride;
         memset(o, 0, stride);
         *(uint64_t *)o = k->ident; *(int16_t *)(o + 8) = k->filter;
         *(uint16_t *)(o + 10) = (uint16_t)((k->flags & ~(EV_ADD | EV_ENABLE | EV_RECEIPT)) | (eof ? EV_EOF : 0));
-        *(uint32_t *)(o + 12) = k->fflags; *(int64_t *)(o + 16) = data; *(uint64_t *)(o + 24) = k->udata;
+        *(uint32_t *)(o + 12) = fflags; *(int64_t *)(o + 16) = data; *(uint64_t *)(o + 24) = k->udata;
         if (stride == 48) { *(uint64_t *)(o + 32) = k->ext[0]; *(uint64_t *)(o + 40) = k->ext[1]; }
         c++;
-        if (k->flags & EV_ONESHOT) q->k[i--] = q->k[--q->n];
+        if (k->flags & EV_ONESHOT) kn_drop(q, i--);
         else if (k->flags & EV_DISPATCH) k->off = 1;
     }
     return c;
@@ -2767,6 +2820,7 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
         mem_prepare((uint64_t)a2, (uint64_t)a3, 1);        // Windows writes it: lazy pages, the shared cache's data (mem.c)
         if (e->kind == FD_DIR) { *err = D_EISDIR; return 1; }
         if (e->kind == FD_NULL) return 1;
+        if (e->kind == FD_FSESTREAM) { int64_t r = fse_read(e->priv, (e->flags & O_NONBLOCK) != 0, (uint8_t *)a2, (uint64_t)a3, err); if (r >= 0) *val = r; return 1; }
         DWORD got = 0;
         OVERLAPPED o, *po = NULL;
         if (n == 153 || n == 414) { memset(&o, 0, sizeof o); o.Offset = (DWORD)a4; o.OffsetHigh = (DWORD)((uint64_t)a4 >> 32); po = &o; }
@@ -2947,23 +3001,16 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
             VLOG("ioctl 0x%x on a socket: not supported\n", req);
             *err = D_ENOTTY; return 1;
         }
-        // /dev/fsevents (coreservicesd's file-ID tree needs it): FSEVENTS_CLONE gives a stream of events as an
-        // fd, here a pipe whose write end stays open, so a read waits for events that never come (file changes
-        // are not reported yet). Its other ioctls, and the stream's (group 's'), are accepted.
+        // /dev/fsevents (fseventsd, and coreservicesd's file-ID tree): FSEVENTS_CLONE gives a stream of file changes
+        // as an fd (fsevents.c)
         if (e->kind == FD_FSEVENTS && req == 0x80187301u) {   // FSEVENTS_CLONE: _IOW('s', 1, fsevent_clone_args)
-            HANDLE rh, wh;
-            if (!a3 || !CreatePipe(&rh, &wh, NULL, 65536)) { *err = D_EINVAL; return 1; }
-            AcquireSRWLockExclusive(&fd_lock);
-            int cfd = fd_alloc(0);
-            if (cfd >= 0) { memset(&fds[cfd], 0, sizeof fds[cfd]); fds[cfd].kind = FD_PIPE; fds[cfd].h = rh; }
-            ReleaseSRWLockExclusive(&fd_lock);
-            if (cfd < 0) { CloseHandle(rh); CloseHandle(wh); *err = D_EMFILE; return 1; }
-            *(int32_t *)*(uint64_t *)(a3 + 16) = cfd;          // fsevent_clone_args.fd (after event_list, num_events, depth)
-            return 1;                                          // wh: kept, so the stream never ends
+            *err = a3 ? fse_clone((const uint8_t *)a3) : D_EINVAL;
+            return 1;
         }
         if (e->kind == FD_FSEVENTS) return 1;
-        if (e->kind == FD_PIPE && ((req >> 8) & 0xff) == 's') {   // a stream's FSEVENTS_* ioctls
-            if (req == 0x40087367u && a3) *(uint64_t *)a3 = 1;      // FSEVENTS_GET_CURRENT_ID
+        if (e->kind == FD_FSESTREAM) {
+            if (req == FIONREAD) *(int32_t *)a3 = fse_pending(e->priv);
+            else *err = fse_ioctl(e->priv, req, a3);
             return 1;
         }
         if (req == FIONREAD && e->kind != FD_CONSOLE) {

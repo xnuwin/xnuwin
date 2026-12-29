@@ -39,7 +39,8 @@ _Static_assert(sizeof(d_stat64) == 144, "struct stat64 is 144 bytes");
 // FD_KQUEUE: kqueue(): its knotes are kq (bsd.c, "kqueue"; h is NUL)
 // FD_SOCKET: a socket (sock.c): h is a Winsock socket, always non-blocking underneath
 // FD_NECP: necp_open's fd (necp.c): priv is its clients (h is NUL)
-enum { FD_FREE, FD_FILE, FD_DIR, FD_CONSOLE, FD_PIPE, FD_NULL, FD_VFS, FD_SHM, FD_FSEVENTS, FD_PTM, FD_PTS, FD_KQUEUE, FD_SOCKET, FD_NECP };
+// FD_FSEVENTS, FD_FSESTREAM: /dev/fsevents, and a stream of file changes cloned from it (fsevents.c): priv (h is NUL)
+enum { FD_FREE, FD_FILE, FD_DIR, FD_CONSOLE, FD_PIPE, FD_NULL, FD_VFS, FD_SHM, FD_FSEVENTS, FD_PTM, FD_PTS, FD_KQUEUE, FD_SOCKET, FD_NECP, FD_FSESTREAM };
 typedef struct vnode vnode;
 typedef struct {
     int kind;
@@ -57,6 +58,7 @@ typedef struct {
     int nosigpipe;                     //   SO_NOSIGPIPE
     struct kqueue_s *kq;               // FD_KQUEUE: its knotes (bsd.c), shared by dup'd fds
     void *priv;                        // FD_NECP: its clients (necp.c), this fd's only
+    uint32_t vgen;                     // watched by a kqueue (EVFILT_VNODE, vnwatch.c): which open fd this is (0: not watched)
 } fdent;
 typedef struct kqueue_s kqueue_t;
 
@@ -69,6 +71,20 @@ int sock_ready(fdent *e);              // 1 readable, 2 writable, 4 failed
 int sock_nread(fdent *e);              // FIONREAD
 int sock_read_state(fdent *e, int64_t *data, int *eof);   // EVFILT_READ: 1 ready, with bytes (or connections) and EOF
 int bsd_fd_new(int kind, HANDLE h, int flags);   // a new fd, or -1
+// vnwatch.c: what happens to an open file or folder (EVFILT_VNODE)
+typedef struct vnw vnw;
+vnw *vnw_add(int64_t fd, int *err);    // NULL with *err 0: nothing can happen to it
+void vnw_free(vnw *w);
+uint32_t vnw_take(vnw *w, int *closed);   // the NOTE_ bits since the last call; *closed: its fd was closed
+void vnw_fd_closed(uint32_t gen);
+// fsevents.c: /dev/fsevents' streams
+typedef struct fse fse;
+int fse_clone(const uint8_t *args);
+void fse_retain(void *p);
+void fse_close(void *p);
+int fse_pending(void *p);              // bytes to read
+int64_t fse_read(void *p, int nonblock, uint8_t *b, uint64_t n, int *err);
+int fse_ioctl(void *p, uint32_t req, int64_t a);
 // necp.c: Network.framework's path results
 int necp_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, int64_t a6, int64_t *val, int *err);
 int necp_readable(fdent *e);
