@@ -93,6 +93,13 @@ void bsd_audit_set(uint32_t auid, uint32_t asid) {         // and for the childr
     char v[32]; snprintf(v, sizeof v, "%u:%u", auid, asid);
     SetEnvironmentVariableA("XNUWIN_AUDIT", v);
 }
+// A session's flags. Every session here is the Windows user's desktop: AU_SESSION_FLAG_HAS_GRAPHIC_ACCESS |
+// HAS_TTY | HAS_CONSOLE_ACCESS | HAS_AUTHENTICATED. IS_INITIAL (SessionGetInfo's sessionIsRoot) is the system's
+// own session alone, one no user logged in to, as on a Mac: iconservicesagent, told it ran in the root session,
+// refused every user's program, and Finder asked again without end (four processors busy, blank icons)
+static uint64_t audit_flags(uint32_t auid) {
+    return (auid == 0xffffffffu || auid == 0 ? 0x1 : 0) | 0x10 | 0x20 | 0x2000 | 0x4000;
+}
 // setaudit_addr / setauid: xnuwin-server keeps it for the audit tokens, and makes the session (asid -1: a new one)
 static void audit_change(uint32_t auid, uint32_t asid) {
     uint64_t a[3] = { 0, auid, asid }, o[4] = { 0 };
@@ -1826,6 +1833,74 @@ static uint64_t boot_time_us(void) {
     return us;
 }
 
+// The installed system's version and build, from its SystemVersion.plist. (They were a fixed 15.7 and 24G0: on 15.8.3
+// LaunchServices held every app of the system for one too new for this Mac: "no entry" signs over the Dock's icons,
+// and `open` found no program for anything.)
+static const char *system_version(int build) {
+    static char v[2][32];
+    static volatile LONG done;
+    if (!done) {
+        uint64_t n = 0;
+        const uint8_t *f = vfs_slurp("/System/Library/CoreServices/SystemVersion.plist", &n);
+        char t[2048] = "";
+        if (f) memcpy(t, f, n < sizeof t - 1 ? (size_t)n : sizeof t - 1);
+        static const char *key[2] = { "<key>ProductVersion</key>", "<key>ProductBuildVersion</key>" }, *dflt[2] = { "15.7", "24G0" };
+        for (int i = 0; i < 2; i++) {
+            const char *k = strstr(t, key[i]), *a = k ? strstr(k, "<string>") : NULL, *b = a ? strstr(a, "</string>") : NULL;
+            if (b && b - a > 8 && b - a < 8 + 32) snprintf(v[i], sizeof v[i], "%.*s", (int)(b - a - 8), a + 8);
+            else strcpy(v[i], dflt[i]);
+        }
+        InterlockedExchange(&done, 1);
+    }
+    return v[build];
+}
+// hw.cputype and the rest that build tools, Homebrew and language runtimes ask about the processor. 1: answered
+static int sysctl_cpu(const char *name, void *old, size_t *oldlenp, int *r) {
+    static const struct { const char *n; int64_t v; int size; } fixed[] = {
+        { "hw.cputype", 0x01000007, 4 }, { "hw.cpusubtype", 8, 4 }, { "hw.cpu64bit_capable", 1, 4 }, { "hw.byteorder", 1234, 4 },
+        { "hw.cpufamily", 0x1cf8a03e, 4 },                     // Comet Lake, the iMac20,1's (hw.model)
+        { "hw.cpusubfamily", 0, 4 }, { "hw.packages", 1, 4 }, { "hw.nperflevels", 1, 4 }, { "hw.tbfrequency", 1000000000, 8 },
+        { "hw.optional.x86_64", 1, 4 }, { "hw.optional.floatingpoint", 1, 4 }, { "hw.optional.arm64", 0, 4 },
+        { "machdep.cpu.address_bits.virtual", 48, 4 }, { "sysctl.proc_native", 1, 4 },
+    };
+    // (hw.optional.avx1_0 stays unanswered: told of AVX, the window server also reads machdep.cpu.leaf7_features and
+    // more of a real display driver, and ended at its start in CoreDisplay, CGXOnlineEnabledHardwareDisplayDevices)
+    static const struct { const char *n; int leaf, reg, bit; } feat[] = {
+        { "mmx", 1, 3, 23 }, { "sse", 1, 3, 25 }, { "sse2", 1, 3, 26 }, { "sse3", 1, 2, 0 }, { "supplementalsse3", 1, 2, 9 },
+        { "sse4_1", 1, 2, 19 }, { "sse4_2", 1, 2, 20 }, { "aes", 1, 2, 25 }, { "rdrand", 1, 2, 30 },
+        { "f16c", 1, 2, 29 }, { "fma", 1, 2, 12 }, { "bmi1", 7, 1, 3 }, { "avx2_0", 7, 1, 5 }, { "bmi2", 7, 1, 8 }, { "adx", 7, 1, 19 },
+        { "enfstrg", 7, 1, 9 }, { "avx512f", 7, 1, 16 },
+    };
+    for (size_t i = 0; i < sizeof fixed / sizeof *fixed; i++)
+        if (!strcmp(name, fixed[i].n)) { *r = sysctl_int(old, oldlenp, fixed[i].v, (size_t)fixed[i].size); return 1; }
+    int c[4];
+    if (!strncmp(name, "hw.optional.", 12))
+        for (size_t i = 0; i < sizeof feat / sizeof *feat; i++)
+            if (!strcmp(name + 12, feat[i].n)) {
+                __asm__("cpuid" : "=a"(c[0]), "=b"(c[1]), "=c"(c[2]), "=d"(c[3]) : "a"(feat[i].leaf), "c"(0));
+                *r = sysctl_int(old, oldlenp, (c[feat[i].reg] >> feat[i].bit) & 1, 4);
+                return 1;
+            }
+    if (!strcmp(name, "machdep.cpu.brand_string") || !strcmp(name, "machdep.cpu.vendor")) {
+        char t[52] = "";
+        if (name[12] == 'v') {
+            __asm__("cpuid" : "=a"(c[0]), "=b"(c[1]), "=c"(c[2]), "=d"(c[3]) : "a"(0), "c"(0));
+            memcpy(t, &c[1], 4); memcpy(t + 4, &c[3], 4); memcpy(t + 8, &c[2], 4);
+        } else for (int i = 0; i < 3; i++) {
+            __asm__("cpuid" : "=a"(c[0]), "=b"(c[1]), "=c"(c[2]), "=d"(c[3]) : "a"(0x80000002 + i), "c"(0));
+            memcpy(t + 16 * i, c, 16);
+        }
+        *r = sysctl_str(old, oldlenp, t);
+        return 1;
+    }
+    if (!strcmp(name, "machdep.cpu.core_count") || !strcmp(name, "machdep.cpu.thread_count")) {
+        SYSTEM_INFO si; GetSystemInfo(&si);
+        *r = sysctl_int(old, oldlenp, si.dwNumberOfProcessors, 4);
+        return 1;
+    }
+    return 0;
+}
+
 // the new value of the call in progress (kern.devname reads its dev_t); shared by threads, set and read within one call
 static const void *volatile sysctl_new;
 static volatile size_t sysctl_newlen;
@@ -1844,8 +1919,8 @@ static int sysctl_by_name_quiet(const char *name, void *old, size_t *oldlenp) {
     MEMORYSTATUSEX ms; ms.dwLength = sizeof ms; GlobalMemoryStatusEx(&ms);
     if (!strcmp(name, "kern.ostype")) return sysctl_str(old, oldlenp, "Darwin");
     if (!strcmp(name, "kern.osrelease")) return sysctl_str(old, oldlenp, "24.6.0");
-    if (!strcmp(name, "kern.osversion")) return sysctl_str(old, oldlenp, "24G0");
-    if (!strcmp(name, "kern.osproductversion")) return sysctl_str(old, oldlenp, "15.7");
+    if (!strcmp(name, "kern.osversion")) return sysctl_str(old, oldlenp, system_version(1));
+    if (!strcmp(name, "kern.osproductversion")) return sysctl_str(old, oldlenp, system_version(0));
     if (!strcmp(name, "kern.version")) return sysctl_str(old, oldlenp, "Darwin Kernel Version 24.6.0: xnuwin");
     if (!strcmp(name, "kern.hostname")) return sysctl_str(old, oldlenp, "xnuwin");
     // launchd (pid 1) insists on boot-args; XNUWIN_BOOTARGS sets them ("-s": single-user, a shell on the console)
@@ -1908,6 +1983,8 @@ static int sysctl_by_name_quiet(const char *name, void *old, size_t *oldlenp) {
     // booted from a read-only system volume with a Data volume firmlinked in, as xnuwin lays / out (DesktopServices'
     // TCFURLInfo::BootedROSP decides how it walks paths by it)
     if (!strcmp(name, "vfs.generic.apfs.rosp")) return sysctl_int(old, oldlenp, 1, 4);
+    int r;
+    if (sysctl_cpu(name, old, oldlenp, &r)) { VLOG("sysctl %s: asked\n", name); return r; }
     return D_ENOENT;
 }
 static int sysctl_by_name(const char *name, void *old, size_t *oldlenp) {
@@ -3686,7 +3763,7 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
             uint8_t *ai = (uint8_t *)a2;
             memset(ai, 0, 36);
             *(uint32_t *)ai = (uint32_t)o[1];
-            *(uint64_t *)(ai + 40) = 0x1 | 0x10 | 0x20 | 0x2000 | 0x4000;
+            *(uint64_t *)(ai + 40) = audit_flags((uint32_t)o[1]);
         }
         return 1;
     case 353: if (a1) *(uint32_t *)a1 = audit_auid(); return 1;   // getauid
@@ -3705,8 +3782,7 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
             uint8_t ai[48] = { 0 };                        // auid, mask, termid, asid (36), flags (u64 at 40)
             *(uint32_t *)ai = audit_auid();
             *(uint32_t *)(ai + 36) = audit_asid();
-            // AU_SESSION_FLAG_IS_INITIAL | HAS_GRAPHIC_ACCESS | HAS_TTY | HAS_CONSOLE_ACCESS | HAS_AUTHENTICATED
-            *(uint64_t *)(ai + 40) = 0x1 | 0x10 | 0x20 | 0x2000 | 0x4000;
+            *(uint64_t *)(ai + 40) = audit_flags(audit_auid());
             memset((void *)a1, 0, (size_t)a2);
             memcpy((void *)a1, ai, (size_t)a2 < sizeof ai ? (size_t)a2 : sizeof ai);
         }
