@@ -363,6 +363,7 @@ static void *vm_alloc_over(void *want, uint64_t size, DWORD prot, int lazy) {
     MEMORY_BASIC_INFORMATION m;
     size = (size + 0xFFF) & ~0xFFFull;
     if (!VirtualQuery(want, &m, sizeof m) || m.State == MEM_FREE) return vm_alloc(want, size, prot, lazy);
+    if (m.Type == MEM_MAPPED && bsd_fview_private((uint64_t)want, size) < 0) return NULL;   // over a file's view: not into the file
     void *p = VirtualAlloc(want, size, MEM_COMMIT, PAGE_READWRITE);
     if (!p) return NULL;
     memset(p, 0, size);
@@ -403,6 +404,13 @@ static void shared_remove(uint64_t addr) {             // its view is being unma
         if (shared_views[i].addr == addr) { CloseHandle(shared_views[i].sec); shared_views[i].addr = 0; }
     ReleaseSRWLockExclusive(&shared_lock);
 }
+static int shared_starts(uint64_t addr) {              // a view kept here begins there (inside its Windows view: map_section)
+    int y = 0;
+    AcquireSRWLockShared(&shared_lock);
+    for (int i = 0; i < SHARED_MAX && !y; i++) y = shared_views[i].addr == addr;
+    ReleaseSRWLockShared(&shared_lock);
+    return y;
+}
 static HANDLE shared_find(uint64_t addr, uint64_t *off) {   // the section under addr, and addr's offset in it
     HANDLE h = NULL;
     AcquireSRWLockShared(&shared_lock);
@@ -417,9 +425,11 @@ static HANDLE shared_find(uint64_t addr, uint64_t *off) {   // the section under
 // A view of section sec (offset off, size bytes) at *addrp, or anywhere (64 KB aligned)
 static int64_t map_section(HANDLE sec, uint64_t off, uint64_t size, uint64_t *addrp, int anywhere, int prot) {
     DWORD access = (prot & VM_PROT_WRITE) ? FILE_MAP_WRITE : FILE_MAP_READ;
-    void *p = MapViewOfFileEx(sec, access, (DWORD)(off >> 32), (DWORD)off, (SIZE_T)size, anywhere ? NULL : (void *)*addrp);
+    uint64_t in = anywhere ? off & 0xFFFF : 0;             // Windows maps from a multiple of 64 KB: from the one before
+    off -= in;
+    void *p = MapViewOfFileEx(sec, access, (DWORD)(off >> 32), (DWORD)off, (SIZE_T)(size + in), anywhere ? NULL : (void *)*addrp);
     if (!p) return KERN_NO_SPACE;
-    *addrp = (uint64_t)p;
+    *addrp = (uint64_t)p + in;
     return KERN_SUCCESS;
 }
 
@@ -697,6 +707,62 @@ static int local_vm_copy(const uint8_t *msg, uint32_t send_size, uint8_t *rcv, u
     mig_error_reply(rcv, reply_port, id, kr);
     return 1;
 }
+// mach_vm_region (4816, and vm_region_64, 3824: the same layout here) of this task, VM_REGION_BASIC_INFO_64 (9): the
+// region at the address or the next one after it. CoreAnimation asks it of an image's memory before it shares that with
+// WindowServer (CA::Render::Shmem::new_shmem), and shares nothing when it fails: the wallpaper stayed empty. A lazy
+// region (mem.c) is its protection whether touched yet or not. Read-only for good is what Windows won't make writable:
+// a view of a file or a section made without write access.
+extern uint32_t mem_lazy_prot(uint64_t a);
+static int win_to_vm_prot(DWORD p) {
+    if (p & PAGE_GUARD) return 0;
+    switch (p & 0xff) {
+    case PAGE_READONLY: return 1;
+    case PAGE_READWRITE: case PAGE_WRITECOPY: return 3;
+    case PAGE_EXECUTE: return 4;
+    case PAGE_EXECUTE_READ: return 5;
+    case PAGE_EXECUTE_READWRITE: case PAGE_EXECUTE_WRITECOPY: return 7;
+    }
+    return 0;
+}
+static int region_at(uint64_t a, MEMORY_BASIC_INFORMATION *m, int *prot) {   // 0: nothing is mapped there (m says how far)
+    if (!VirtualQuery((void *)(uintptr_t)a, m, sizeof *m)) { m->RegionSize = 0; return 0; }
+    uint32_t lz = m->State == MEM_FREE ? 0 : m->State == MEM_RESERVE ? mem_lazy_prot(a) : 0;
+    *prot = win_to_vm_prot(m->State == MEM_RESERVE ? lz : m->Protect);
+    return m->State != MEM_FREE;
+}
+static int local_vm_region(const uint8_t *msg, uint32_t send_size, uint8_t *rcv, uint32_t rcv_size, uint32_t option) {
+    const mach_msg_header_t *h = (const void *)msg;
+    int id = h->msgh_id;
+    if ((id != 4816 && id != 3824) || !(option & MACH_SEND_MSG) || !(option & MACH_RCV_MSG) || send_size < 48 || rcv_size < 104 ||
+        h->msgh_remote_port != (task_port_name ? task_port_name : 0x103)) return 0;
+    uint64_t a = *(const uint64_t *)(msg + 32) & ~0xFFFull;
+    if (*(const int32_t *)(msg + 40) != 9 || *(const uint32_t *)(msg + 44) < 9) { mig_error_reply(rcv, h->msgh_local_port, id, 4); return 1; }
+    uint32_t reply_port = h->msgh_local_port;
+    MEMORY_BASIC_INFORMATION m;
+    int prot = 0, p2;
+    while (!region_at(a, &m, &prot)) {
+        if (!m.RegionSize) { mig_error_reply(rcv, reply_port, id, 1); return 1; }     // KERN_INVALID_ADDRESS: none left
+        a = (uint64_t)(uintptr_t)m.BaseAddress + m.RegionSize;
+    }
+    uint64_t base = (uint64_t)(uintptr_t)m.BaseAddress, end = base + m.RegionSize;
+    void *ab = m.AllocationBase; DWORD ap = m.AllocationProtect, type = m.Type;
+    while (region_at(end, &m, &p2) && m.AllocationBase == ab && p2 == prot) end = (uint64_t)(uintptr_t)m.BaseAddress + m.RegionSize;
+    uint64_t size = end - base;
+    memset(rcv, 0, 104);
+    mach_msg_header_t *r = (void *)rcv;
+    r->msgh_bits = MACH_MSGH_BITS_COMPLEX | 0x12; r->msgh_size = 104; r->msgh_local_port = reply_port; r->msgh_id = id + 100;
+    *(uint32_t *)(rcv + 24) = 1;                                   // one descriptor: the object's name, none
+    rcv[28 + 10] = 17; rcv[28 + 11] = MACH_MSG_PORT_DESCRIPTOR;
+    *(uint32_t *)(rcv + 44) = 1;                                   // NDR
+    memcpy(rcv + 48, &base, 8); memcpy(rcv + 56, &size, 8);
+    *(uint32_t *)(rcv + 64) = 9;
+    int32_t *i = (int32_t *)(rcv + 68);                            // vm_region_basic_info_64, packed to 4
+    i[0] = prot;
+    i[1] = type == MEM_MAPPED && (win_to_vm_prot(ap) & 3) == 1 ? win_to_vm_prot(ap) : 7;
+    i[2] = 1;                                                      // VM_INHERIT_COPY
+    i[3] = type == MEM_MAPPED;                                     // shared
+    return 1;
+}
 // task_info(mach_task_self(), TASK_DYLD_INFO (17)): dyld's all_image_infos, which dyld gave the kernel at its start
 // (proc_info PROC_INFO_CALL_SET_DYLD_IMAGES: bsd.c keeps it). Answered here: {u64 address, u64 size, int format}.
 // libpas (WebKit's allocator) asserts it succeeds, to see whether libSystem is up (all_image_infos+0x19).
@@ -736,6 +802,7 @@ static int local_vm_msg(swapblk *b, const uint8_t *msg, uint32_t send_size, uint
     if (local_iokit_map(b, msg, send_size, rcv, rcv_size, option)) return 1;
     if (local_vm_remap(msg, send_size, rcv, rcv_size, option)) return 1;
     if (local_vm_copy(msg, send_size, rcv, rcv_size, option)) return 1;
+    if (local_vm_region(msg, send_size, rcv, rcv_size, option)) return 1;
     if ((h->msgh_id != 4811 && h->msgh_id != 4817) || !(option & MACH_SEND_MSG) || !(option & MACH_RCV_MSG) ||
         rcv_size < (h->msgh_id == 4811 ? 44u : 56u) ||
         h->msgh_remote_port != (task_port_name ? task_port_name : 0x103)) return 0;
@@ -787,13 +854,16 @@ static int local_vm_msg(swapblk *b, const uint8_t *msg, uint32_t send_size, uint
         big_section("mach_make_memory_entry_64 (new)", sz);
         sec = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, (DWORD)(sz >> 32), (DWORD)sz, NULL);
     } else {                           // memory we have: a section's view (see "shared memory"), or made one
-        HANDLE mine = shared_find(addr, &off);
+        HANDLE mine = shared_find(addr, &off), fv = NULL;
+        // memory mapped from a file (iconservicesagent's finished icon, copied to the program that asked)
+        if (!mine) mine = fv = bsd_fview_section(addr, size, (perm & MAP_MEM_VM_COPY) != 0, &off);
         // without MAP_MEM_VM_COPY the entry shares the memory, as XNU's default named entry does (coreservicesd
         // shares a page with each client so: no flag at all)
         if (!mine) mine = make_shareable(addr, !(perm & MAP_MEM_VM_COPY), !(perm & 2), &off);        if (!mine || !DuplicateHandle(GetCurrentProcess(), mine, GetCurrentProcess(), &sec, 0, FALSE, DUPLICATE_SAME_ACCESS)) sec = NULL;
         if (!mine) LOG("mach_make_memory_entry_64: 0x%llx (size 0x%llx, permission 0x%x): not shareable here\n",
                        (unsigned long long)addr, (unsigned long long)size, perm);
-        if (mine && (perm & MAP_MEM_VM_COPY) && !shared_find(addr, &(uint64_t){ 0 })) CloseHandle(mine);   // a copy's own section
+        if (fv) CloseHandle(fv);
+        else if (mine && (perm & MAP_MEM_VM_COPY) && !shared_find(addr, &(uint64_t){ 0 })) CloseHandle(mine);   // a copy's own section
     }
     if (!sec) { mig_error_reply(rcv, reply_port, 4817, KERN_INVALID_ARGUMENT); return 1; }
     uint64_t a[4] = { (uint64_t)(uintptr_t)sec, sz, off, (uint64_t)(perm & 7) }, o = 0;
@@ -823,9 +893,9 @@ static int vm_free(uint64_t addr, uint64_t size) {
     MEMORY_BASIC_INFORMATION mbi;
     if (!VirtualQuery((void *)addr, &mbi, sizeof mbi) || mbi.State == MEM_FREE) return 0;
     if (mbi.Type == MEM_MAPPED && bsd_fview_free(addr, size)) return 1;   // a read-only file mapping (bsd.c)
-    if (mbi.Type == MEM_MAPPED && addr == (uint64_t)mbi.AllocationBase) {  // a view (shm_open's mmap, shared memory): all of it
-        shared_remove(addr);
-        return UnmapViewOfFile((void *)addr);
+    if (mbi.Type == MEM_MAPPED && (addr == (uint64_t)mbi.AllocationBase || shared_starts(addr))) {  // a view (shm_open's mmap, shared
+        shared_remove(addr);                               // memory): all of it
+        return UnmapViewOfFile(mbi.AllocationBase);
     }
     size = (size + 0xFFF) & ~0xFFFull;
     uint64_t base = (uint64_t)mbi.AllocationBase, end = base;
@@ -1091,9 +1161,9 @@ swapblk *thread_attach(uint32_t thread_port) {
     // pid: set before the first thread after execve; uid (XNUWIN_UID, launchd-lite's daemons: 0) for audit tokens
     char uv[16];
     uint64_t uid = GetEnvironmentVariableA("XNUWIN_UID", uv, sizeof uv) ? (uint64_t)atoi(uv) : 501;
-    uint64_t a[3] = { thread_port, (uint64_t)(uint32_t)xnuwin_pid, 1ull << 32 | uid };
+    uint64_t a[4] = { thread_port, (uint64_t)(uint32_t)xnuwin_pid, 1ull << 32 | uid, GetCurrentThreadId() };
     xw_resp r;
-    if (rpc(b, OP_HELLO, a, 3, NULL, 0, &r, NULL, NULL)) DIE("xnuwin-server refused this thread\n");
+    if (rpc(b, OP_HELLO, a, 4, NULL, 0, &r, NULL, NULL)) DIE("xnuwin-server refused this thread\n");
     // its audit session: one it inherited from a parent started from Windows (XNUWIN_AUDIT "auid:asid") goes to
     // xnuwin-server; otherwise the one xnuwin-server set up (its parent's, or launchd's PSPA_AU_SESSION)
     // A program started from Windows as a user (not root) joins that user's login, when there is one: its audit
@@ -1250,6 +1320,7 @@ static sysret unix_syscall(swapblk *b, uint32_t n, int64_t a1, int64_t a2, int64
     }
     switch (n) {
     case 1: {                          // exit
+        { extern void bsd_made_done_all(void); bsd_made_done_all(); }
         extern void watch_flush(void);
         watch_flush();                 // XNUWIN_BREAK: what ran, before it is gone
         xnuwin_at_exit();
@@ -1497,6 +1568,7 @@ static int64_t mach_trap(swapblk *b, uint32_t n, int64_t a1, int64_t a2, int64_t
     switch (n) {
     case 10: {                         // _kernelrpc_mach_vm_allocate_trap(task, *addr, size, flags)
         uint64_t *addrp = (uint64_t *)a2;
+        if (!a3) { *addrp = 0; return KERN_SUCCESS; }      // as XNU: nothing asked, nothing given (coreaudiod's empty names)
         void *p = vm_alloc((a4 & VM_FLAGS_ANYWHERE) ? NULL : (void *)*addrp, a3, PAGE_READWRITE, lazy_tag((uint32_t)a4));
         if (!p) return KERN_NO_SPACE;
         *addrp = (uint64_t)p;
@@ -1588,10 +1660,12 @@ static int64_t mach_trap(swapblk *b, uint32_t n, int64_t a1, int64_t a2, int64_t
         if (!kr && a3) *(uint32_t *)a3 = (uint32_t)o;
         return kr;
     case 77:                           // _kernelrpc_mach_port_request_notification_trap(task, name, msgid, sync, notify, poly, *previous)
-        // port-destroyed, no-senders and dead-name requests are kept and delivered by xnuwin-server; send-possible
-        // is accepted and never sent yet
-        if (a3 == 0x45 || a3 == 0x46 || a3 == 0x48) {
-            uint64_t a[5] = { (uint64_t)a2, (uint64_t)a3, (uint64_t)a4, (uint64_t)a5, (uint64_t)a6 };
+        // port-destroyed, no-senders and dead-name requests are kept and delivered by xnuwin-server. A send-possible one
+        // (0x42) hears dead-name when the port dies, as XNU's does; that a full queue has room again is never sent yet.
+        // libdispatch's send-dead sources ask so: launchd waited for ever for a dead job's per-pid ports (every app's
+        // com.apple.axserver), "service not yet quiesced", and never started it again
+        if (a3 == 0x45 || a3 == 0x46 || a3 == 0x48 || a3 == 0x42) {
+            uint64_t a[5] = { (uint64_t)a2, a3 == 0x42 ? 0x48 : (uint64_t)a3, (uint64_t)a4, (uint64_t)a5, (uint64_t)a6 };
             xw_resp r;
             kr = rpc(b, OP_PORT_REQUEST_NOTIFY, a, 5, NULL, 0, &r, NULL, NULL);
             if (sargs[0]) *(uint32_t *)sargs[0] = kr ? 0 : (uint32_t)r.o[0];
@@ -1681,10 +1755,30 @@ static int64_t mach_trap(swapblk *b, uint32_t n, int64_t a1, int64_t a2, int64_t
         return rpc_simple(b, OP_SEM_SIGNAL, a1, 0, 0, NULL);
     case 34:                           // semaphore_signal_all_trap(sem)
         return rpc_simple(b, OP_SEM_SIGNAL_ALL, a1, 0, 0, NULL);
+    case 35:                           // semaphore_signal_thread_trap(sem, thread): whichever thread waits
+        return rpc_simple(b, OP_SEM_SIGNAL, a1, 0, 0, NULL);
+    case 37: case 39: {                // semaphore_wait_signal_trap(wait, signal) / semaphore_timedwait_signal_trap(wait, signal, sec, nsec)
+        uint64_t a[5] = { (uint32_t)a1, (uint32_t)a2, n == 39, (uint32_t)a3, (uint32_t)a4 }, ov[4];   // one step: Core Audio's IO messages
+        return server_call(b, OP_SEM_WAIT_SIGNAL, a, 5, NULL, 0, ov, NULL, NULL);
+    }
     case 36:                           // semaphore_wait_trap(sem)
         return rpc_simple(b, OP_SEM_WAIT, a1, 0, 0, NULL);
     case 38:                           // semaphore_timedwait_trap(sem, sec, nsec)
         return rpc_simple(b, OP_SEM_TIMEDWAIT, a1, a2, a3, NULL);
+    case 90: {                         // mach_wait_until_trap(deadline): Core Audio's IO threads sleep to their next cycle so
+        extern uint64_t commpage_mach_time(void);
+        extern int sig_wait(swapblk *b, int n, const HANDLE *hs, DWORD ms);
+        uint64_t now = commpage_mach_time();
+        if ((uint64_t)a1 <= now) return KERN_SUCCESS;
+        HANDLE h = CreateWaitableTimerExA(NULL, NULL, 0x2 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+        if (!h) h = CreateWaitableTimerExA(NULL, NULL, 0, TIMER_ALL_ACCESS);
+        LARGE_INTEGER due; due.QuadPart = -(LONGLONG)(((uint64_t)a1 - now + 99) / 100);
+        int w = -1;
+        if (h && SetWaitableTimer(h, &due, 0, NULL, NULL, FALSE)) w = sig_wait(b, 1, &h, INFINITE);
+        if (h) CloseHandle(h);
+        if (w == -2) { b->interrupted = 0; return 14; }    // KERN_ABORTED: a signal
+        return KERN_SUCCESS;
+    }
     // mk_timer: a port that gets a message at a mach_absolute_time() deadline (xnuwin-server times it)
     case 91: {                         // mk_timer_create() -> the port's name (MACH_PORT_NULL on failure)
         o = 0;
@@ -1776,26 +1870,48 @@ static void strace_line(uint32_t cls, uint32_t n, int64_t a1, int64_t a2, int64_
 //   receives it and the service the port is (named from launchd's lookup replies), its XPC keys, what it received.
 // XNUWIN_TRACE_MIN_US=n: only calls that took at least n us (default 0: every call)
 // XNUWIN_TRACE_STACK_US=n: the macOS callers of calls that took at least n us (default 10000)
+// XNUWIN_TRACE_DEPTH=n: how many callers (default 8)
 // XNUWIN_TRACE_ONLY=a|b: only processes whose command line has one of these
 // tools/dev/trace.ps1 merges a folder's files into one timeline and filters it.
-static int64_t trace_min_us, trace_stack_us = 10000;
+static int64_t trace_min_us, trace_stack_us = 10000, trace_depth = 8;
 static double trace_us_per_tick;
 static int64_t tr_now_us(void) {
     LARGE_INTEGER c; QueryPerformanceCounter(&c);
     return (int64_t)((double)c.QuadPart * trace_us_per_tick);
 }
-static void tr_callers(char *o, size_t n, const uint64_t *gf) {
+// The name of an address in the dyld shared cache, remembered: finding one walks an image's whole symbol table (about
+// 10 ms), which made a traced program too slow for the ones that wait for it
+static int tr_symbol(uint64_t pc, char *out, size_t n) {
     extern const char *shreg_symbolize(uint64_t pc, char *out, size_t n);
+    typedef struct { uint64_t pc; char name[120]; } ent;
+    enum { SLOTS = 1 << 15 };
+    static ent *tab;
+    static SRWLOCK lk = SRWLOCK_INIT;
+    ent *e = NULL;
+    uint32_t h = (uint32_t)((pc * 0x9E3779B97F4A7C15ull) >> 49);
+    AcquireSRWLockShared(&lk);
+    int hit = tab && tab[h].pc == pc;
+    if (hit) snprintf(out, n, "%s", tab[h].name);
+    ReleaseSRWLockShared(&lk);
+    if (hit) return 1;
+    if (!shreg_symbolize(pc, out, n)) return 0;
+    AcquireSRWLockExclusive(&lk);
+    if (!tab) tab = calloc(SLOTS, sizeof *tab);
+    if (tab) { e = &tab[h]; e->pc = pc; snprintf(e->name, sizeof e->name, "%s", out); }
+    ReleaseSRWLockExclusive(&lk);
+    return 1;
+}
+static void tr_callers(char *o, size_t n, const uint64_t *gf) {
     uint64_t pc = gf[1], fp = gf[0];
     size_t l = 0;
     o[0] = 0;
-    for (int depth = 0; depth < 8 && pc && l + 2 < n; depth++) {
+    for (int depth = 0; depth < trace_depth && pc && l + 2 < n; depth++) {
         uint64_t off = 0;
         char sym[160];
         const char *f = bsd_mapping_at(pc, &off);
         int k;
         if (f) k = snprintf(o + l, n - l, "%s%s+0x%llx", depth ? " < " : "", strrchr(f, '/') ? strrchr(f, '/') + 1 : f, (unsigned long long)off);
-        else if (shreg_symbolize(pc, sym, sizeof sym)) k = snprintf(o + l, n - l, "%s%s", depth ? " < " : "", sym);
+        else if (tr_symbol(pc, sym, sizeof sym)) k = snprintf(o + l, n - l, "%s%s", depth ? " < " : "", sym);
         else k = snprintf(o + l, n - l, "%s0x%llx", depth ? " < " : "", (unsigned long long)pc);
         if (k < 0) break;
         l += (size_t)k < n - l ? (size_t)k : n - l - 1;
@@ -1824,6 +1940,10 @@ static void trace_record(swapblk *b, uint32_t cls, uint32_t n, int64_t a1, int64
         }
         if (path && !IsBadStringPtrA(path, 256)) snprintf(det, sizeof det, "\"%.200s\"", path);
         else snprintf(det, sizeof det, "0x%llx 0x%llx", (unsigned long long)a1, (unsigned long long)a2);
+        if (n == 220 && !IsBadReadPtr((const void *)a2, 24)) {      // getattrlist: which attributes
+            const uint32_t *al = (const uint32_t *)a2; size_t k = strlen(det);
+            snprintf(det + k, sizeof det - k, " %x %x %x %x %x", al[1], al[2], al[3], al[4], al[5]);
+        }
     } else if (b->tr_dlen) snprintf(det, sizeof det, "%s", b->tr_detail);
     else snprintf(det, sizeof det, "0x%llx 0x%llx", (unsigned long long)a1, (unsigned long long)a2);
     for (char *c = det; *c; c++) if (*c == '\t' || *c == '\n' || *c == '\r') *c = ' ';
@@ -1831,7 +1951,7 @@ static void trace_record(swapblk *b, uint32_t cls, uint32_t n, int64_t a1, int64
     if (dur < 0) snprintf(res, sizeof res, "-");
     else if (cls == SYSCALL_CLASS_UNIX && r.err) snprintf(res, sizeof res, "errno %lld", (long long)r.val);
     else snprintf(res, sizeof res, "0x%llx", (unsigned long long)r.val);
-    char callers[640] = "";
+    char callers[4096] = "";
     if ((dur < 0 || dur >= trace_stack_us) && b->gate_frame) tr_callers(callers, sizeof callers, b->gate_frame);
     char line[2048];
     int len = snprintf(line, sizeof line, "%lld\t%lu\t%d\t%lu\t%s\t%s\t%lld\t%s\t%s\t%s\n", (long long)t0,
@@ -2007,6 +2127,7 @@ void kern_init(void) {
         LARGE_INTEGER f; QueryPerformanceFrequency(&f);
         trace_us_per_tick = 1e6 / (double)f.QuadPart;
         if (getenv("XNUWIN_TRACE_MIN_US")) trace_min_us = atoll(getenv("XNUWIN_TRACE_MIN_US"));
+        if (getenv("XNUWIN_TRACE_DEPTH")) trace_depth = atoll(getenv("XNUWIN_TRACE_DEPTH"));
         if (getenv("XNUWIN_TRACE_STACK_US")) trace_stack_us = atoll(getenv("XNUWIN_TRACE_STACK_US"));
         char fn[MAX_PATH + 64];
         snprintf(fn, sizeof fn, "%s\\trace-%lu.log", td, (unsigned long)GetCurrentProcessId());

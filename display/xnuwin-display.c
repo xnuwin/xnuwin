@@ -372,6 +372,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "xnuwin-display: %s\n", zero_copy ? "zero-copy (the VRAM section is a D3D12 heap)" : "CPU copy into an upload buffer");
     apply_mode();
     if (test) CreateThread(NULL, 0, pattern_thread, NULL, 0, NULL);
+    else { extern void sound_start(void); sound_start(); }      // sound.c
 
     LARGE_INTEGER qf, t0, t1; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&t0);
     long n = 0, n0 = 0;
