@@ -831,7 +831,7 @@ static int xh_nconns;
 // whole ring on each, so one is enough)
 static void CALLBACK xh_input(void *ctx, BOOLEAN timed_out) {
     (void)ctx; (void)timed_out;
-    AcquireSRWLockExclusive(&L);
+    l_lock();
     for (int i = 0; i < xh_nconns; i++) {
         port *p = xh_conns[i]->notify;
         if (!p || p->dead || p->head) continue;
@@ -842,7 +842,7 @@ static void CALLBACK xh_input(void *ctx, BOOLEAN timed_out) {
         m->local_type = PORT_SEND;
         enqueue(p, m);
     }
-    ReleaseSRWLockExclusive(&L);
+    l_unlock();
 }
 static void xh_notification_port(ioconn *cn) {   // lock held
     static HANDLE wait;
