@@ -27,11 +27,11 @@
 #include <psapi.h>
 
 #define FORK_MAGIC 0x4B524F46u          // "FORK"
-#define MAX_FORK_FDS 256
+#define MAX_FORK_FDS 2560               // MAX_FDS (bsd.h)
 
 typedef struct {
-    int fd, kind, flags, cloexec;
-    uint64_t handle;
+    int fd, kind, flags, cloexec, sfam, stype, connected, made;
+    uint64_t handle, dir_pos, ofd;
     char mac_path[512];
 } fork_fd;
 
@@ -199,7 +199,6 @@ int64_t xnuwin_fork(swapblk *b, int *err) {
     HANDLE sec = CreateFileMappingA(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, sizeof(fork_blob), NULL);
     if (!sec) { *err = 12; return -1; }
     fork_blob *fb = MapViewOfFile(sec, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(fork_blob));
-    memset(fb, 0, sizeof *fb);
     fb->magic = FORK_MAGIC;
     fb->parent_pid = (DWORD)xnuwin_pid;
     sig_export(b, &fb->sig);

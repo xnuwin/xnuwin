@@ -626,8 +626,15 @@ void vfs_automount(const char *root) {
     }
     // the OS cryptex, then the App cryptex (Safari and its frameworks: /Applications/Safari.app links into it), from
     // <root>\.cryptex\app.dmg (tools/install-macos.ps1) or Preboot's cryptex1\current\app.dmg
-    static const struct { const char *file, *name, *point; } cx[] = {
-        { "os.dmg", "OS", "/System/Cryptexes/OS" }, { "app.dmg", "App", "/System/Cryptexes/App" } };
+    // With the system volume they are in the Preboot volume, where its own links /System/Cryptexes/* lead, as on a Mac:
+    // Apple's code builds a file's path anew from its volume and its place there (LaunchServices found no Safari)
+    static const struct { const char *file, *name, *point, *real; } cx[] = {
+        { "os.dmg", "OS", "/System/Cryptexes/OS", "/System/Volumes/Preboot/Cryptexes/OS" },
+        { "app.dmg", "App", "/System/Cryptexes/App", "/System/Volumes/Preboot/Cryptexes/App" } };
+    if (system) {
+        static const char *dirs[] = { "System", "System\\Volumes", "System\\Volumes\\Preboot", "System\\Volumes\\Preboot\\Cryptexes" };
+        for (int k = 0; k < 4; k++) { snprintf(point, sizeof point, "%s%s\\%s", lp, root, dirs[k]); CreateDirectoryA(point, NULL); }
+    }
     for (int k = 0; k < 2; k++) {
         snprintf(image, sizeof image, "%s%s\\.cryptex\\%s", lp, root, cx[k].file);
         DWORD ia = GetFileAttributesA(image);
@@ -640,7 +647,7 @@ void vfs_automount(const char *root) {
         if (ia == INVALID_FILE_ATTRIBUTES || (ia & FILE_ATTRIBUTE_DIRECTORY)) continue;
         // the mount point: in the system volume when that is mounted (a symlink to Preboot there, as on macOS)
         if (!system && (pa == INVALID_FILE_ATTRIBUTES || !(pa & FILE_ATTRIBUTE_DIRECTORY))) { LOG("automount: no mount point %s\n", point); continue; }
-        int e = do_mount("apfs", cx[k].point, image, root);
+        int e = do_mount("apfs", system ? cx[k].real : cx[k].point, image, root);
         if (e) LOG("automount of the %s cryptex failed (error %d)\n", cx[k].name, e);
     }
 }

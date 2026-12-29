@@ -39,7 +39,10 @@ _Static_assert(sizeof(d_stat64) == 144, "struct stat64 is 144 bytes");
 // FD_KQUEUE: kqueue(): its knotes are kq (bsd.c, "kqueue"; h is NUL)
 // FD_SOCKET: a socket (sock.c): h is a Winsock socket, always non-blocking underneath
 // FD_NECP: necp_open's fd (necp.c): priv is its clients (h is NUL)
-enum { FD_FREE, FD_FILE, FD_DIR, FD_CONSOLE, FD_PIPE, FD_NULL, FD_VFS, FD_SHM, FD_FSEVENTS, FD_PTM, FD_PTS, FD_KQUEUE, FD_SOCKET, FD_NECP };
+// FD_ZERO, FD_RANDOM: /dev/zero, /dev/random and /dev/urandom (h is NUL)
+enum { FD_FREE, FD_FILE, FD_DIR, FD_CONSOLE, FD_PIPE, FD_NULL, FD_VFS, FD_SHM, FD_FSEVENTS, FD_PTM, FD_PTS, FD_KQUEUE, FD_SOCKET, FD_NECP,
+       FD_ZERO, FD_RANDOM };
+#define MAX_FDS 2560                   // a multiple of 32 (select's sets)
 typedef struct vnode vnode;
 typedef struct {
     int kind;
@@ -57,6 +60,8 @@ typedef struct {
     int nosigpipe;                     //   SO_NOSIGPIPE
     struct kqueue_s *kq;               // FD_KQUEUE: its knotes (bsd.c), shared by dup'd fds
     void *priv;                        // FD_NECP: its clients (necp.c), this fd's only
+    int made;                          // this open made the file, without x permission (see made_done)
+    int64_t linklen;                   // FD_FILE opened with O_SYMLINK on a link: 1 + its target's length (0: not a link)
 } fdent;
 typedef struct kqueue_s kqueue_t;
 
@@ -93,8 +98,8 @@ void bsd_win_path(const char *mac, char *out, size_t n);       // absolute macOS
 const char *bsd_real_parent(const char *p, char *out, size_t n);   // p with its folder's system-volume links followed
 const char *bsd_root(void);
 // One getattrlistbulk entry (attribute list al) into ent: its length, or 0 if it does not fit
-uint32_t bsd_attr_entry(const uint32_t *al, const char *name, const d_stat64 *st, uint8_t *ent, uint32_t cap);
-int bsd_attrs_supported(const uint32_t *al);
+uint32_t bsd_attr_entry(const uint32_t *al, const char *name, const d_stat64 *st, uint8_t *ent, uint32_t cap, uint64_t opts);
+int bsd_attrs_supported(const uint32_t *al, uint64_t opts);
 void bsd_attr_parent(uint64_t ino);   // ATTR_CMN_PARENTID for the entries packed next (0: each its own)
 
 // shreg.c: the shared region (dyld's shared cache)

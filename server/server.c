@@ -127,6 +127,7 @@ struct port {
     int fp_kind, fp_flags;         // KO_FILEPORT: the fd's kind and open flags (the loader's), its object in section
     uint32_t fp_famtype;           //   (a handle of the server's) or, a socket, fp_sock; socket family | type << 16
     uint64_t fp_sock;
+    void *fp_path; uint32_t fp_pathlen;   //   a file or folder: its position (8 bytes) and macOS path, handed on as they came
     uint64_t context;              // mach_port_set_context / construct's guard: the receiver's (libxpc keeps its connection there)
     port *pd_notify;               // MACH_NOTIFY_PORT_DESTROYED: where the receive right goes when it is destroyed
     struct dnreq *dn;              // MACH_NOTIFY_DEAD_NAME requests of the holders of send rights
@@ -298,6 +299,7 @@ static void sr_sub(port *p, int n) {
             extern void fileport_sock_close(uint64_t s);
             if (p->section) { CloseHandle(p->section); p->section = NULL; }
             if (p->fp_sock) { fileport_sock_close(p->fp_sock); p->fp_sock = 0; }
+            free(p->fp_path); p->fp_path = NULL;
         }
     }
 }
@@ -847,6 +849,7 @@ static kmsg *reply_no_exc_ports(int id) {
 
 static const char *server_root;      // --root: the macOS root (Windows path) of the loader that started us
 #include "iokit.c"
+#include "fifo.c"
 
 static void kernel_server(task *t, port *kp, kmsg *m) {
     const mach_msg_header_t *h = (const void *)m->data;
@@ -1683,6 +1686,15 @@ static DWORD WINAPI conn_main(LPVOID param) {
                 }
             }
             break;
+        case OP_FIFO_OPEN: r.ret = fifo_open(t, q->a[0], q->a[1], (int)q->a[2], q->a[3] != 0, r.o); break;
+        case OP_FIFO_PEER: r.ret = fifo_peer(q->a[0], q->a[1] != 0, q->a[2]); break;
+        case OP_FIFO_WRITE: {
+            fifo *f = fifo_by_id(q->a[0]);
+            DWORD put = 0;
+            if (!f || !WriteFile(f->end[1], payload, q->len, &put, NULL)) r.ret = 5;   // EIO
+            r.o[0] = put;
+            break;
+        }
         case OP_TASK_FOR_PID: {        // no entitlement checks: every process here is the user's own
             task *p = task_by_mac_pid((DWORD)q->a[0]);
             if (!p) { r.ret = 5; break; }
@@ -1994,12 +2006,14 @@ static DWORD WINAPI conn_main(LPVOID param) {
             extern uint32_t fileport_sock_infolen(void);
             extern uint64_t fileport_sock_claim(const void *info);
             HANDLE h = NULL; uint64_t s = 0;
-            if (plen) {
+            int file = (uint32_t)q->a[3] == ~0u;                   // payload: its position and path
+            if (plen && !file) {
                 if (plen != fileport_sock_infolen() || !(s = fileport_sock_claim(payload))) { r.ret = KERN_INVALID_ARGUMENT; break; }
-            } else if (!DuplicateHandle(t->proc, (HANDLE)(uintptr_t)q->a[0], GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+            } else if (q->a[0] ? !DuplicateHandle(t->proc, (HANDLE)(uintptr_t)q->a[0], GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS) : !file) {
                 r.ret = KERN_INVALID_ARGUMENT; break;
             }
             port *p = port_new(KO_FILEPORT);
+            if (file && plen) { p->fp_path = malloc(plen); memcpy(p->fp_path, payload, plen); p->fp_pathlen = plen; }
             p->section = h; p->fp_sock = s; p->fp_kind = (int)q->a[1]; p->fp_flags = (int)q->a[2]; p->fp_famtype = (uint32_t)q->a[3];
             r.o[0] = insert_right(t, (right){ p, PORT_SEND });
             VLOG("pid %lu: fileport 0x%llx (kind %d%s)\n", t->pid, (unsigned long long)r.o[0], p->fp_kind, s ? ", a socket" : "");
@@ -2009,7 +2023,7 @@ static DWORD WINAPI conn_main(LPVOID param) {
             extern uint32_t fileport_sock_infolen(void);
             extern int fileport_sock_dup(uint64_t s, DWORD pid, void *info);
             entry *e = ent_get(t, (uint32_t)q->a[0]);
-            if (!e || !e->p || e->p->ko != KO_FILEPORT || (!e->p->section && !e->p->fp_sock)) { r.ret = KERN_INVALID_ARGUMENT; break; }
+            if (!e || !e->p || e->p->ko != KO_FILEPORT || (!e->p->section && !e->p->fp_sock && !e->p->fp_path)) { r.ret = KERN_INVALID_ARGUMENT; break; }
             port *p = e->p;
             if (p->fp_sock) {
                 out = malloc(fileport_sock_infolen());
@@ -2017,8 +2031,9 @@ static DWORD WINAPI conn_main(LPVOID param) {
                 outlen = fileport_sock_infolen();
             } else {
                 HANDLE h = NULL;
-                if (!DuplicateHandle(GetCurrentProcess(), p->section, t->proc, &h, 0, FALSE, DUPLICATE_SAME_ACCESS)) { r.ret = 5; break; }
+                if (p->section && !DuplicateHandle(GetCurrentProcess(), p->section, t->proc, &h, 0, FALSE, DUPLICATE_SAME_ACCESS)) { r.ret = 5; break; }
                 r.o[0] = (uint64_t)(uintptr_t)h;
+                if (p->fp_path) { out = malloc(p->fp_pathlen); memcpy(out, p->fp_path, p->fp_pathlen); outlen = p->fp_pathlen; }
             }
             r.o[1] = (uint64_t)p->fp_kind; r.o[2] = (uint64_t)(uint32_t)p->fp_flags; r.o[3] = p->fp_famtype;
             break;
@@ -2118,6 +2133,7 @@ static DWORD WINAPI watchdog(LPVOID p) {
     for (;;) {
         Sleep(500);
         AcquireSRWLockExclusive(&L);
+        fifo_sweep();
         int live = 0;                  // the decoder helper does not count
         DWORD helper = vfs_helper_pid();
         for (task *t = tasks; t; t = t->next) live += !t->dead && (!helper || t->pid != helper);

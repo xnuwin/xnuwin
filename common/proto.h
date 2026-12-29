@@ -85,6 +85,12 @@ enum {
     OP_FILEPORT_GET,       // a[0] a fileport's name -> o[0] a handle in the caller (or payload: a socket's protocol info made for
                            //   the caller), o[1] kind, o[2] flags, o[3] family | type << 16
 
+    OP_FIFO_OPEN,          // a[0], a[1] the FIFO's file (volume, index), a[2] 0 read / 1 write / 2 both, a[3] do not wait
+                           //   -> ret 0 or a Darwin errno; o[0] the caller's handle, o[1] its number, o[2] opens of the other end
+    OP_FIFO_PEER,          // a[0] a FIFO's number, a[1] an end (0 read, 1 write), a[2] opens seen -> ret 1: it is open
+                           //   somewhere, or was opened since
+    OP_FIFO_WRITE,         // a[0] a FIFO's number; payload: bytes (an O_RDWR fd's) -> o[0] how many went in (all or 0: full)
+
     // ---- mounted file systems (server/vfs.c). ret: 0, or a Darwin errno ----
     OP_MOUNT = 64,         // a[0] flags; payload "fstype\0mount point\0Windows image path\0root\0"
     OP_UNMOUNT,            // payload "mount point\0"
