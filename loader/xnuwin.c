@@ -419,10 +419,9 @@ int main(int argc, char **argv) {
     snprintf(th_port_s, sizeof th_port_s, "th_port=0x%x", b->thread_port);   // libpthread's main thread port
     char *apple[] = { exec_s, munge_s, entropy_s, th_port_s, NULL };
 
-    {   // who we are, for other processes' proc_info (launchd identifies its callers so)
+    {   // who we are, for the process list (procs.c) and proc_info (launchd identifies its callers so)
         extern DWORD xnuwin_ppid(void);
-        uint64_t pa[2] = { xnuwin_ppid(), (uint64_t)(uint32_t)xnuwin_pgid }, po[4];
-        server_call(b, OP_PROC_SET, pa, 2, mac, (uint32_t)strlen(mac), po, NULL, NULL);
+        procs_announce(b, xnuwin_ppid(), mac, ac, av);
     }
     extern void xnuwin_dyld_boot(swapblk *, const char *, const char *, const char *, int, char **, char **, char **);
     xnuwin_dyld_boot(b, root_dir, exe, mac, ac, av, g_envp, apple);   // never returns
