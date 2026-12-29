@@ -33,6 +33,8 @@ void xnuwin_at_exit(void) {
     extern void bsd_at_exit(void), shreg_dump_syms(void);
     bsd_at_exit();                     // the console as we found it
     shreg_dump_syms();                 // XNUWIN_DUMP_SYMS (debugging)
+    extern volatile LONG fault_data, fault_lazy;
+    if (getenv("XNUWIN_FAULT_STATS")) LOG("faults: %ld first writes to the shared cache's data, %ld first touches of lazy memory\n", fault_data, fault_lazy);
     if (verbose && prof_start) {
         LARGE_INTEGER f; QueryPerformanceFrequency(&f);
         double ms = 1000.0 / (double)f.QuadPart;
@@ -69,6 +71,41 @@ void xnuwin_backtrace(uint64_t pc, uint64_t fp) {
 
 int watch_hit(EXCEPTION_POINTERS *ep);
 void watch_init(void);
+// What the macOS libraries say about a crash themselves: each has a __crash_info section (crashreporter_annotations_t:
+// u64 version, message, signature, backtrace, message2), as a Mac's crash report shows. Swift's fatalError, SwiftUI's
+// "attribute failed to set an initial value: ..." and CFRelease(NULL) are only there.
+void xnuwin_crash_info(void) {
+    extern uint64_t xnuwin_dyld_info_addr;
+    const uint8_t *ai = (const uint8_t *)(uintptr_t)xnuwin_dyld_info_addr;
+    if (!ai || IsBadReadPtr(ai, 16)) return;
+    uint32_t cnt = *(const uint32_t *)(ai + 4);
+    const uint64_t *arr = *(const uint64_t *const *)(ai + 8);
+    if (cnt > 5000 || !arr || IsBadReadPtr(arr, cnt * 24ull)) return;
+    for (uint32_t i = 0; i < cnt; i++) {
+        const uint8_t *h = (const uint8_t *)(uintptr_t)arr[3 * i];
+        if (IsBadReadPtr(h, 32) || *(const uint32_t *)h != 0xfeedfacf) continue;
+        uint32_t nc = *(const uint32_t *)(h + 16), sz = *(const uint32_t *)(h + 20);
+        if (IsBadReadPtr(h + 32, sz)) continue;
+        uint64_t text = 0, at = 0;
+        for (const uint8_t *c = h + 32, *end = c + sz; nc-- && c + 8 <= end; c += *(const uint32_t *)(c + 4)) {
+            if (*(const uint32_t *)(c + 4) < 8) break;
+            if (*(const uint32_t *)c != 0x19) continue;                        // LC_SEGMENT_64
+            if (!strncmp((const char *)c + 8, "__TEXT", 16)) text = *(const uint64_t *)(c + 24);
+            uint32_t ns = *(const uint32_t *)(c + 64);
+            for (uint32_t k = 0; k < ns && c + 72 + 80 * (k + 1) <= end; k++)
+                if (!strncmp((const char *)c + 72 + 80 * k, "__crash_info", 16)) at = *(const uint64_t *)(c + 72 + 80 * k + 32);
+        }
+        if (!at) continue;
+        const uint64_t *n = (const uint64_t *)(uintptr_t)(at + ((uint64_t)(uintptr_t)h - text));
+        if (IsBadReadPtr(n, 40)) continue;
+        for (int k = 1; k <= 4; k += 3) {                                      // message, message2
+            const char *t = (const char *)(uintptr_t)n[k];
+            if (!t || IsBadReadPtr(t, 1) || !*t) continue;
+            const char *path = (const char *)(uintptr_t)arr[3 * i + 1], *b = path && !IsBadReadPtr(path, 1) ? strrchr(path, '/') : NULL;
+            fprintf(stderr, "  %s says: %.600s\n", b ? b + 1 : "?", t);
+        }
+    }
+}
 static LONG CALLBACK veh(PEXCEPTION_POINTERS ep) {
     // first: a first write to a page of the shared cache's data, from any code (shreg.c: "the data"). Nothing here
     // may touch the TEB, which may hold macOS's TSD.
@@ -165,6 +202,7 @@ static LONG CALLBACK veh(PEXCEPTION_POINTERS ep) {
             if (ok && len >= 6) { fprintf(stderr, "  crash message: \"%.*s\"\n", len, s); break; }
         }
     }
+    xnuwin_crash_info();
     xnuwin_backtrace(rip, c->Rbp);
     xnuwin_at_exit();
     // the parent sees what XNU would report: death by the matching signal

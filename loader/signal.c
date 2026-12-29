@@ -211,10 +211,33 @@ static void box_names(int32_t pid, char *m, char *e, size_t n) {
     snprintf(e, n, "Local\\xnuwin-sigev-%ld", (long)pid);
 }
 
+// The event Local\\xnuwin-dump-<windows pid>, set from outside (tools/dev/dump.ps1): what every thread is doing right now,
+// with its macOS callers, appended to logs\\dump-<windows pid>.log beside xnuwin.exe. For a program that hangs as it runs.
+static char wbuf[64 * 1024];
+static int wlen;
+static void wout(const char *fmt, ...);
+static void watch_once(HANDLE err, int bt);
+static void dump_now(void) {
+    char fn[MAX_PATH + 64];
+    DWORD n = GetModuleFileNameA(NULL, fn, MAX_PATH);
+    while (n && fn[n - 1] != '\\') n--;
+    snprintf(fn + n, sizeof fn - n, "logs"); CreateDirectoryA(fn, NULL);
+    snprintf(fn + n, sizeof fn - n, "logs\\dump-%lu.log", (unsigned long)GetCurrentProcessId());
+    HANDLE f = CreateFileA(fn, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    watch_once(f, 1);
+    extern void wq_dump(void (*out)(const char *fmt, ...));
+    wlen = 0; wq_dump(wout);
+    DWORD w; WriteFile(f, wbuf, (DWORD)wlen, &w, NULL);
+    CloseHandle(f);
+}
 static DWORD WINAPI box_listener(LPVOID p) {
     (void)p;
-    HANDLE w[2] = { box_event, box_quit };
-    while (WaitForMultipleObjects(2, w, FALSE, INFINITE) == WAIT_OBJECT_0) {
+    char dn[64]; snprintf(dn, sizeof dn, "Local\\xnuwin-dump-%lu", (unsigned long)GetCurrentProcessId());
+    HANDLE w[3] = { box_event, box_quit, CreateEventA(NULL, FALSE, FALSE, dn) };
+    DWORD k;
+    while ((k = WaitForMultipleObjects(w[2] ? 3 : 2, w, FALSE, INFINITE)) == WAIT_OBJECT_0 || k == WAIT_OBJECT_0 + 2) {
+        if (k == WAIT_OBJECT_0 + 2) { dump_now(); continue; }
         LONG bits = InterlockedExchange(&box->pending, 0);
         for (int s = 1; s < NSIG; s++) if (bits & (LONG)BIT(s)) sig_raise(s);
     }
@@ -247,6 +270,8 @@ static void abort_report(swapblk *b) {
     if (!b || !b->gate_frame || InterlockedExchange(&done, 1)) return;
     extern void xnuwin_backtrace(uint64_t pc, uint64_t fp);
     LOG("abort() in pid %ld thread %lu:\n", (long)xnuwin_pid, GetCurrentThreadId());
+    extern void xnuwin_crash_info(void);
+    xnuwin_crash_info();
     xnuwin_backtrace(b->gate_frame[1], b->gate_frame[0]);
 }
 // XNUWIN_WATCH=<seconds>: every that many seconds, each thread's state: the
@@ -257,8 +282,6 @@ static void abort_report(swapblk *b) {
 // The watcher takes no lock a stuck thread may hold: each snapshot is formatted into its own buffer and
 // written straight to the stderr handle (not through the C runtime's stream lock), the thread list is
 // read even when its lock stays busy, and a mapping lookup that would wait is skipped.
-static char wbuf[64 * 1024];
-static int wlen;
 static void wout(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -274,7 +297,13 @@ static const char *watch_mapping(uint64_t pc, uint64_t *off) {
     const char *f = bsd_mapping_try(pc, off, &busy);
     return busy ? "(mapping table busy)" : f;
 }
-static void watch_stack(const uint64_t *gf) {
+static int peek(uint64_t at, void *to, size_t n) {
+    SIZE_T got;
+    return ReadProcessMemory(GetCurrentProcess(), (void *)(uintptr_t)at, to, n, &got) && got == n;
+}
+static void watch_stack(uint64_t at) {     // gate_frame: rbp, return address
+    uint64_t gf[2];
+    if (!peek(at, gf, sizeof gf)) return;
     extern const char *shreg_symbolize(uint64_t pc, char *out, size_t n);
     uint64_t pc = gf[1], fp = gf[0];
     for (int depth = 0; depth < 40 && pc; depth++) {
@@ -284,10 +313,9 @@ static void watch_stack(const uint64_t *gf) {
         if (f) wout("      %s+0x%llx\n", strrchr(f, '/') ? strrchr(f, '/') + 1 : f, (unsigned long long)off);
         else if (shreg_symbolize(pc, sym, sizeof sym)) wout("      %s\n", sym);
         else wout("      0x%llx\n", (unsigned long long)pc);
-        MEMORY_BASIC_INFORMATION mbi;
-        if (!fp || (fp & 7) || !VirtualQuery((void *)fp, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT) break;
-        pc = ((volatile uint64_t *)fp)[1];
-        fp = ((volatile uint64_t *)fp)[0];
+        uint64_t f2[2];                    // (the thread may run on, and its stack go, while this reads)
+        if (!fp || (fp & 7) || !peek(fp, f2, sizeof f2)) break;
+        fp = f2[0]; pc = f2[1];
     }
 }
 // a thread outside macOS code: its Windows frames (unwind data of xnuwin.exe and the system DLLs), as module+offset
@@ -302,9 +330,9 @@ static void watch_win_stack(CONTEXT *c) {
         DWORD64 img = 0;
         PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(c->Rip, &img, NULL);
         if (!fn) {                                 // a leaf: its return address is on top of the stack
-            MEMORY_BASIC_INFORMATION mbi;
-            if (!VirtualQuery((void *)c->Rsp, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT) break;
-            c->Rip = *(volatile uint64_t *)c->Rsp; c->Rsp += 8;
+            uint64_t ra;
+            if (!peek(c->Rsp, &ra, 8)) break;
+            c->Rip = ra; c->Rsp += 8;
             continue;
         }
         PVOID hd; DWORD64 ef;
@@ -312,11 +340,58 @@ static void watch_win_stack(CONTEXT *c) {
     }
 }
 
+static void watch_once(HANDLE err, int bt) {
+    extern const char *bsd_syscall_name(int n);
+    extern const char *mach_trap_name(int n);
+    wlen = 0;
+    int locked = 0;
+    for (int k = 0; k < 200 && !(locked = TryAcquireSRWLockShared(&reg_lock)); k++) Sleep(10);
+    wout("[watch pid %ld] %d threads%s\n", (long)xnuwin_pid, nthreads, locked ? "" : " (thread list lock busy)");
+    for (int i = 0; i < nthreads && i < 256; i++) {
+        swapblk *b = threads[i];
+        if (!b) continue;
+        uint32_t s = b->sys_num, word = 0;
+        if (s) {
+            uint32_t cls = s >> 24, n = s & 0xFFFFFF;
+            const char *name = cls == 2 ? bsd_syscall_name((int)n) : cls == 1 ? mach_trap_name((int)n) : NULL;
+            char num[16]; if (!name) { snprintf(num, sizeof num, "#%u", n); name = num; }
+            wout("  thread %lu (port 0x%x): in %s %s(0x%llx, 0x%llx, 0x%llx, 0x%llx)\n", GetThreadId(b->thread), b->thread_port,
+                 cls == 2 ? "bsd" : cls == 1 ? "mach" : "mdep", name, (unsigned long long)b->sys_args[0],
+                 (unsigned long long)b->sys_args[1], (unsigned long long)b->sys_args[2], (unsigned long long)b->sys_args[3]);
+            if (cls == 1 && n == 47 && (b->sys_args[1] & 2))   // mach_msg2 receiving: on which name
+                wout("    receives on 0x%x\n", (unsigned)((uint64_t)b->a6_trace >> 32));
+            if (cls == 2 && (n == 515 || n == 544) && b->sys_args[1])   // ulock_wait(2): the word as it is now
+                wout("    word at 0x%llx is now 0x%x\n", (unsigned long long)b->sys_args[1], peek(b->sys_args[1], &word, 4) ? word : 0);
+            if (bt && b->gate_frame) watch_stack((uint64_t)(uintptr_t)b->gate_frame);
+        } else if (SuspendThread(b->thread) != (DWORD)-1) {
+            CONTEXT c; c.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+            uint64_t off = 0;
+            if (!GetThreadContext(b->thread, &c)) c.Rip = 0;
+            ResumeThread(b->thread);       // first: the lookups take locks the stopped thread may hold
+            const char *f = c.Rip ? watch_mapping(c.Rip, &off) : NULL;
+            extern const char *shreg_symbolize(uint64_t pc, char *out, size_t n);
+            char sym[256];
+            if (!f && c.Rip && shreg_symbolize(c.Rip, sym, sizeof sym)) {   // in the shared cache: its frames
+                wout("  thread %lu (port 0x%x): running macOS code\n", GetThreadId(b->thread), b->thread_port);
+                uint64_t gf[2] = { c.Rbp, c.Rip };
+                    watch_stack((uint64_t)(uintptr_t)gf);
+            } else if (f) wout("  thread %lu (port 0x%x): running %s @file+0x%llx\n", GetThreadId(b->thread), b->thread_port, f,
+                        (unsigned long long)off);
+            else {                                     // the loader, or Windows: rip as an xnuwin.exe RVA (tools/dev/exesym.sh)
+                uint64_t exe = (uint64_t)GetModuleHandleA(NULL);
+                wout("  thread %lu (port 0x%x): not in macOS code, rip 0x%llx (xnuwin.exe+0x%llx)\n", GetThreadId(b->thread),
+                     b->thread_port, (unsigned long long)c.Rip, (unsigned long long)(c.Rip - exe));
+                if (bt && c.Rip) watch_win_stack(&c);  // (the thread may have moved on: a best effort)
+            }
+        }
+    }
+    if (locked) ReleaseSRWLockShared(&reg_lock);
+    DWORD w;
+    WriteFile(err, wbuf, (DWORD)wlen, &w, NULL);
+}
 static DWORD WINAPI watcher(LPVOID p) {
     DWORD every = (DWORD)(uintptr_t)p;
     int bt = getenv("XNUWIN_WATCH_BT") != NULL;
-    extern const char *bsd_syscall_name(int n);
-    extern const char *mach_trap_name(int n);
     HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
     char dir[MAX_PATH];                    // XNUWIN_WATCH_DIR: a file per process there (stderr may be a pty)
     if (GetEnvironmentVariableA("XNUWIN_WATCH_DIR", dir, sizeof dir)) {
@@ -325,54 +400,7 @@ static DWORD WINAPI watcher(LPVOID p) {
         HANDLE f = CreateFileA(fn, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, 0, NULL);
         if (f != INVALID_HANDLE_VALUE) err = f;
     }
-    for (;;) {
-        Sleep(every * 1000);
-        wlen = 0;
-        int locked = 0;
-        for (int k = 0; k < 200 && !(locked = TryAcquireSRWLockShared(&reg_lock)); k++) Sleep(10);
-        wout("[watch pid %ld] %d threads%s\n", (long)xnuwin_pid, nthreads, locked ? "" : " (thread list lock busy)");
-        for (int i = 0; i < nthreads && i < 256; i++) {
-            swapblk *b = threads[i];
-            if (!b) continue;
-            uint32_t s = b->sys_num;
-            if (s) {
-                uint32_t cls = s >> 24, n = s & 0xFFFFFF;
-                const char *name = cls == 2 ? bsd_syscall_name((int)n) : cls == 1 ? mach_trap_name((int)n) : NULL;
-                char num[16]; if (!name) { snprintf(num, sizeof num, "#%u", n); name = num; }
-                wout("  thread %lu (port 0x%x): in %s %s(0x%llx, 0x%llx, 0x%llx, 0x%llx)\n", GetThreadId(b->thread), b->thread_port,
-                     cls == 2 ? "bsd" : cls == 1 ? "mach" : "mdep", name, (unsigned long long)b->sys_args[0],
-                     (unsigned long long)b->sys_args[1], (unsigned long long)b->sys_args[2], (unsigned long long)b->sys_args[3]);
-                if (cls == 1 && n == 47 && (b->sys_args[1] & 2))   // mach_msg2 receiving: on which name
-                    wout("    receives on 0x%x\n", (unsigned)((uint64_t)b->a6_trace >> 32));
-                if (cls == 2 && (n == 515 || n == 544) && b->sys_args[1])   // ulock_wait(2): the word as it is now
-                    wout("    word at 0x%llx is now 0x%x\n", (unsigned long long)b->sys_args[1], *(volatile uint32_t *)b->sys_args[1]);
-                if (bt && b->gate_frame) watch_stack(b->gate_frame);
-            } else if (SuspendThread(b->thread) != (DWORD)-1) {
-                CONTEXT c; c.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
-                uint64_t off = 0;
-                if (!GetThreadContext(b->thread, &c)) c.Rip = 0;
-                ResumeThread(b->thread);       // first: the lookups take locks the stopped thread may hold
-                const char *f = c.Rip ? watch_mapping(c.Rip, &off) : NULL;
-                extern const char *shreg_symbolize(uint64_t pc, char *out, size_t n);
-                char sym[256];
-                if (!f && c.Rip && shreg_symbolize(c.Rip, sym, sizeof sym)) {   // in the shared cache: its frames
-                    wout("  thread %lu (port 0x%x): running macOS code\n", GetThreadId(b->thread), b->thread_port);
-                    uint64_t gf[2] = { c.Rbp, c.Rip };
-                    watch_stack(gf);
-                } else if (f) wout("  thread %lu (port 0x%x): running %s @file+0x%llx\n", GetThreadId(b->thread), b->thread_port, f,
-                            (unsigned long long)off);
-                else {                                     // the loader, or Windows: rip as an xnuwin.exe RVA (tools/dev/exesym.sh)
-                    uint64_t exe = (uint64_t)GetModuleHandleA(NULL);
-                    wout("  thread %lu (port 0x%x): not in macOS code, rip 0x%llx (xnuwin.exe+0x%llx)\n", GetThreadId(b->thread),
-                         b->thread_port, (unsigned long long)c.Rip, (unsigned long long)(c.Rip - exe));
-                    if (bt && c.Rip) watch_win_stack(&c);  // (the thread may have moved on: a best effort)
-                }
-            }
-        }
-        if (locked) ReleaseSRWLockShared(&reg_lock);
-        DWORD w;
-        WriteFile(err, wbuf, (DWORD)wlen, &w, NULL);
-    }
+    for (;;) { Sleep(every * 1000); watch_once(err, bt); }
 }
 
 // XNUWIN_PROFILE=<ms>: a sampling profiler. Every that many ms, each thread running macOS code (not in a syscall)

@@ -276,6 +276,27 @@ static void kick(void) {                 // lock held: wake idle threads, or sta
     }
 }
 
+// the workqueue's state, for the dump (signal.c): the counts, and each workloop that is served, owned or has work or waiters
+void wq_dump(void (*out)(const char *fmt, ...)) {
+    int locked = 0;
+    for (int k = 0; k < 50 && !(locked = TryAcquireSRWLockShared(&lock)); k++) Sleep(10);
+    out("  workqueue%s: %d threads (%d idle, %d starting), manager %d/%d, kevent %d, asked for", locked ? "" : " (lock busy)", nthreads, idle, starting, mgr_req, mgr_out, kev_out);
+    for (int q = 6; q >= 1; q--) if (req[q] || req_oc[q]) out(" qos%d %d/%d", q, req[q], req_oc[q]);
+    out("\n");
+    for (wloop *w = locked ? wloops : NULL; w; w = w->next) {
+        int n = 0, r = 0, wt = 0;
+        for (knote *k = knotes; k; k = k->next) if (k->wl == w) { n++; r += ready(k); wt += k->waiters; }
+        if (!w->serving && !w->owner && !r && !wt) continue;
+        SIZE_T got; uint64_t st = 0;
+        ReadProcessMemory(GetCurrentProcess(), (void *)(w->id + 0x38), &st, 8, &got);
+        out("  workloop 0x%llx: serving %d, owner 0x%x, dq_state 0x%llx, %d knotes, %d ready\n", (unsigned long long)w->id, w->serving, w->owner, (unsigned long long)st, n, r);
+        for (knote *k = knotes; k; k = k->next) if (k->wl == w)
+            out("    f %d id 0x%llx flags 0x%x ff 0x%x qos 0x%x%s%s waiters %d woken %d ext %llx %llx %llx\n", k->kev.filter, (unsigned long long)k->kev.ident, k->kev.flags,
+                k->kev.fflags, (unsigned)k->kev.qos, k->active ? " active" : "", k->disabled ? " disabled" : "", k->waiters, k->woken,
+                (unsigned long long)k->kev.ext[1], (unsigned long long)k->kev.ext[2], (unsigned long long)k->kev.ext[3]);
+    }
+    if (locked) ReleaseSRWLockShared(&lock);
+}
 static wloop *wl_find(uint64_t id, int create) {
     for (wloop *w = wloops; w; w = w->next) if (w->id == id) return w;
     if (!create) return NULL;
