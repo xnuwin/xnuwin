@@ -227,12 +227,15 @@ static group *data_group(uint64_t a) {
         if (groups[k].pg && a >= groups[k].addr && a < groups[k].addr + groups[k].size) return &groups[k];
     return NULL;
 }
+static int eager_data(void) { static int v = -1; if (v < 0) v = getenv("XNUWIN_EAGER_DATA") != NULL; return v; }
+volatile LONG fault_data, fault_lazy;      // first writes and first touches taken as exceptions (XNUWIN_FAULT_STATS)
 int shreg_first_write(uint64_t a) {        // a write fault at a: 1 if it was a first write (now allowed)
     group *g = data_group(a);
     if (!g) return 0;
     uint64_t i = (a - g->addr) >> 12;
     uint8_t s = g->pg[i];
     if (!(s & 2)) return 0;                // not writable for macOS either: a real fault
+    InterlockedIncrement(&fault_data);
     g->pg[i] = s | ARMED;                  // (another thread may have armed it already: no harm)
     return protect(g->addr + (i << 12), 0x1000, win_prot(s & 7, 1));
 }
@@ -468,6 +471,7 @@ static int map_region(uint32_t nfiles, HANDLE parent) {
             if (ReadProcessMemory(parent, g, &pgr, sizeof pgr, &got) && pgr.addr == g->addr && pgr.size == g->size && pgr.pg)
                 ReadProcessMemory(parent, pgr.pg, g->pg, (SIZE_T)npages, &got);
         }
+        if (eager_data()) for (uint64_t j = 0; j < npages; j++) g->pg[j] |= ARMED;
         data_apply(g, 0, npages);
     }
     mapped = 1;
