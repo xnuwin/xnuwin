@@ -262,3 +262,4 @@ void sig_exec_state(char *out, size_t n);   // execve: dispositions and mask for
 void sig_set_exec_state(const char *s);
 
 
+unsigned mac_ncpu(void);               // the processors macOS is told of (XNUWIN_NCPU: at most that many)   commpage.c

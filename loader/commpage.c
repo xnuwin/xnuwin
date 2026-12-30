@@ -86,6 +86,11 @@ static uint32_t nt_scale;
 uint64_t commpage_mach_time(void) {
     return (uint64_t)(((unsigned __int128)(__rdtsc() - nt_tsc_base) * nt_scale) >> 32) + nt_ns_base;
 }
+unsigned mac_ncpu(void) {
+    static unsigned n;
+    if (!n) { SYSTEM_INFO si; GetSystemInfo(&si); const char *e = getenv("XNUWIN_NCPU"); unsigned most = e ? (unsigned)atoi(e) : 0; n = most && most < si.dwNumberOfProcessors ? most : si.dwNumberOfProcessors; }
+    return n;
+}
 
 void commpage_init(void) {
     uint8_t *p = VirtualAlloc(COMMPAGE, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -95,7 +100,7 @@ void commpage_init(void) {
     MEMORYSTATUSEX ms;
     ms.dwLength = sizeof ms;
     GlobalMemoryStatusEx(&ms);
-    unsigned ncpu = si.dwNumberOfProcessors;
+    unsigned ncpu = mac_ncpu();
     uint64_t caps = cpu_caps(ncpu);
 
     memcpy(p + 0x000, "commpage 64-bit", 16);              // _COMM_PAGE_SIGNATURE
