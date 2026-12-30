@@ -3096,6 +3096,12 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
         // process acting for a user: loginwindow asks launchd for the user's login so, ruid the user, euid 0)
         int u = n == 126 ? (int)a2 : (int)a1, ru = n == 23 ? (int)a1 : n == 126 ? (int)a1 : -1;
         if (u == -1 && ru == -1) return 1;
+        static SRWLOCK lk = SRWLOCK_INIT;                  // WindowServer changes it back and forth: the server hears it in the same order
+        AcquireSRWLockExclusive(&lk);
+        // the real uid stays what it was: WindowServer starts as root, acts as _windowserver and, for moments, as the
+        // user. coreservicesd refuses a caller whose uid isn't the asked one unless its real uid is 0, and CarbonCore
+        // aborts then ("Got back failure to initialize FileID tree universe")
+        if (ru == -1 && proc_ruid_v < 0) proc_ruid_v = (int)proc_uid();
         if (u != -1) {
             proc_uid_v = u;
             char v[16]; snprintf(v, sizeof v, "%d", u); SetEnvironmentVariableA("XNUWIN_UID", v);
@@ -3106,6 +3112,7 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
         int eff = (int)proc_uid();
         uint64_t ua[2] = { (uint64_t)(uint32_t)eff, proc_ruid_v < 0 || proc_ruid_v == eff ? 0 : (uint64_t)(uint32_t)proc_ruid_v + 1 }, uo[4];
         server_call(blk(), OP_PROC_UID, ua, 2, NULL, 0, uo, NULL, NULL);
+        ReleaseSRWLockExclusive(&lk);
         return 1;
     }
     case 181: case 182: case 127: case 80: case 243: return 1;          // setgid, setegid, setregid, setgroups, initgroups
