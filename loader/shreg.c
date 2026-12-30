@@ -227,12 +227,15 @@ static group *data_group(uint64_t a) {
         if (groups[k].pg && a >= groups[k].addr && a < groups[k].addr + groups[k].size) return &groups[k];
     return NULL;
 }
+static int eager_data(void) { static int v = -1; if (v < 0) v = getenv("XNUWIN_EAGER_DATA") != NULL; return v; }
+volatile LONG fault_data, fault_lazy;      // first writes and first touches taken as exceptions (XNUWIN_FAULT_STATS)
 int shreg_first_write(uint64_t a) {        // a write fault at a: 1 if it was a first write (now allowed)
     group *g = data_group(a);
     if (!g) return 0;
     uint64_t i = (a - g->addr) >> 12;
     uint8_t s = g->pg[i];
     if (!(s & 2)) return 0;                // not writable for macOS either: a real fault
+    InterlockedIncrement(&fault_data);
     g->pg[i] = s | ARMED;                  // (another thread may have armed it already: no harm)
     return protect(g->addr + (i << 12), 0x1000, win_prot(s & 7, 1));
 }
@@ -274,6 +277,7 @@ static void unmap_all(void) {
 // ---- injection sites in the cache's code -----------------------------------------------------
 // The chunks of code views that hold sites, with their sites. Sites come per cache file,
 // from the cache's index (or a scan of its ~3000 images the first time).
+int inject_wants(uint32_t kind);       // inject.c
 static inject_site *fsites[16];
 static int fcounts[16];
 static int sites_ready;
@@ -326,7 +330,7 @@ static int chunks_of(int vi, uint64_t *out, int max) {
     if (f >= 16) return 0;
     for (int k = 0; k < fcounts[f]; k++) {
         const inject_site *s = &fsites[f][k];
-        if (s->off < v->fileoff || s->off + s->len > v->fileoff + v->size) continue;
+        if (s->off < v->fileoff || s->off + s->len > v->fileoff + v->size || !inject_wants(s->kind)) continue;
         uint64_t a = v->addr + (s->off - v->fileoff);
         for (uint64_t c = a & ~(GRAN - 1); c <= ((a + s->len - 1) & ~(GRAN - 1)); c += GRAN) {
             int dup = 0;
@@ -468,6 +472,7 @@ static int map_region(uint32_t nfiles, HANDLE parent) {
             if (ReadProcessMemory(parent, g, &pgr, sizeof pgr, &got) && pgr.addr == g->addr && pgr.size == g->size && pgr.pg)
                 ReadProcessMemory(parent, pgr.pg, g->pg, (SIZE_T)npages, &got);
         }
+        if (eager_data()) for (uint64_t j = 0; j < npages; j++) g->pg[j] |= ARMED;
         data_apply(g, 0, npages);
     }
     mapped = 1;

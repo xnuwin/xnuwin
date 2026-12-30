@@ -54,6 +54,23 @@ int inject_match_sidt(const uint8_t *q, uint64_t avail) {
     return 0;
 }
 
+// SkyLight's layer_blit_entry (the window server's drawing without a GPU) draws as many lines at a time as fit in 16 KB:
+//   B8 00 40 00 00   48 29 D0   31 D2   48 F7 F1     mov $0x4000,%eax ; sub %rdx,%rax ; xor %edx,%edx ; div %rcx (a line's bytes)
+// For a window made of layers each piece walks its whole layer tree: a video 900 points wide, 4 lines at a time, 128 times a
+// picture, 23 ms, and a video is converted whole for each piece. Past 16 KB the function takes its buffer from mmap itself,
+// as large as the window needs, so only the number changes: 64 MB, a whole 4K screen and more.
+// QuartzCore's software renderer picks the blend function: movzbl 0x1d8(%r11),%eax; cmpq $0x3a,%rax; ... leaq table(%rip),%r8;
+// movq (%r8,%rax,8),%rax. 0x3a (the last mode) and the offset tell this version of it from others.
+int inject_match_blend(const uint8_t *p, uint64_t avail) {
+    if (avail < 80 || memcmp(p, "\x41\x0F\xB6\x83\xD8\x01\x00\x00\x48\x83\xF8\x3A", 12)) return 0;
+    for (int i = 12; i < 64; i++) if (!memcmp(p + i, "\x4C\x8D\x05", 3) && !memcmp(p + i + 7, "\x49\x8B\x04\xC0", 4)) return i;
+    return 0;
+}
+int inject_match_blitbuf(const uint8_t *p, uint64_t avail) {
+    static const uint8_t pat[13] = { 0xB8, 0x00, 0x40, 0x00, 0x00, 0x48, 0x29, 0xD0, 0x31, 0xD2, 0x48, 0xF7, 0xF1 };
+    return avail >= 13 && p[0] == 0xB8 && !memcmp(p, pat, 13) ? 13 : 0;
+}
+
 //   _pthread_setspecific:  48 8D 4F F6  lea -0xa(%rdi),%rcx ;  B8 16 00 00 00  mov $EINVAL,%eax
 const uint8_t inject_setspecific_prologue[9] = { 0x48, 0x8D, 0x4F, 0xF6, 0xB8, 0x16, 0x00, 0x00, 0x00 };
 
@@ -76,6 +93,8 @@ static int scan_text(const uint8_t *s, uint64_t size, uint64_t foff, inject_site
         if (inject_match_syscall10(p, &imm)) { ADD(foff + i, SITE_SYSCALL10, 10); i += 9; }
         else if (i + 7 <= size && inject_match_syscall7(p, &imm)) { ADD(foff + i, SITE_SYSCALL7, 7); i += 6; }
         else if (i + 9 <= size && inject_match_gsneg(p)) { ADD(foff + i, SITE_GSNEG, 9); i += 8; }
+        else if ((l = inject_match_blend(p, size - i))) ADD(foff + i + (uint64_t)l, SITE_BLEND, 11);
+        else if ((l = inject_match_blitbuf(p, size - i))) { ADD(foff + i, SITE_BLITBUF, (uint32_t)l); i += (uint64_t)l - 1; }
         else if ((l = inject_match_sidt(p, size - i))) { ADD(foff + i, SITE_SIDT, (uint32_t)l); i += (uint64_t)l - 1; }
     }
     return n;

@@ -16,8 +16,10 @@ enum {
     SITE_SIDT      = 4,    // sidt d8(%rbp/%rsp) as a CPU number -> andl $0, d8(...)
     SITE_TSD       = 5,    // _pthread_setspecific's prologue -> hook that also writes the live %gs slot
     SITE_TSDCLEAR  = 6,    // _pthread_tsd_cleanup's movq $0,disp(base,index,8) -> call a thunk that also clears the %gs slot
+    SITE_BLITBUF   = 7,    // the window server's software drawing: its buffer of 16 KB -> 64 MB (see inject_match_blitbuf)
+    SITE_BLEND     = 8,    // its table of blend functions: vibrantColorMatrix gets one of ours (Finder's sidebar icons; see inject_match_blend)
 };
-#define SITE_KINDS 7
+#define SITE_KINDS 9
 
 typedef struct {
     uint64_t off;          // file offset (from the start of the file, not the slice)
@@ -45,13 +47,16 @@ int inject_match_sidt(const uint8_t *p, uint64_t avail);     // returns the site
 extern const uint8_t inject_setspecific_prologue[9];
 int inject_match_tsdclear(const uint8_t *p);                 // movq $0, disp32(base,index,8) (12 bytes)
 
+int inject_match_blitbuf(const uint8_t *p, uint64_t avail);  // returns the site's length (13), or 0
+int inject_match_blend(const uint8_t *p, uint64_t avail);    // returns the distance to the table's lea + mov (11 bytes), or 0
+
 // ---- the index file: <root>\.xnuwin\inject.idx, written by xnuwin-prep ----------------
 // header, then nfiles entries, then the sites, then the paths (NUL-terminated)
 #define INJECT_IDX_MAGIC "XNWINJ02"
 typedef struct { char magic[8]; uint32_t nfiles, nsites; uint64_t sites_off, paths_off; } inject_idx_header;
 // ---- a shared cache's index: <root>\.xnuwin\inject-cache-<uuid>.idx, written on first use ----
 // header, then nfiles u32 counts (sites per cache file, in dyld's order), then the sites
-#define INJECT_CACHE_MAGIC "XNWCAC03"
+#define INJECT_CACHE_MAGIC "XNWCAC05"
 typedef struct { char magic[8]; uint8_t uuid[16]; uint32_t nfiles, nsites; } inject_cache_header;
 
 typedef struct {

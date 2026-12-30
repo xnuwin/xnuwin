@@ -9,7 +9,8 @@
 #define LD_PATH 1024                   // macOS frameworks nest deep; Windows paths beyond MAX_PATH use \\?\ internally
 
 extern int verbose;
-#define LOG(...)  fprintf(stderr, "[xnuwin] " __VA_ARGS__)
+#include "../common/logline.h"
+#define LOG(...)  log_line("[xnuwin] " __VA_ARGS__)
 #define VLOG(...) do { if (verbose) LOG(__VA_ARGS__); } while (0)
 #define DIE(...)  do { LOG(__VA_ARGS__); fflush(stderr); ExitProcess(3); } while (0)
 
@@ -65,6 +66,7 @@ typedef struct swapblk {
     int64_t a5_trace, a6_trace;
     // signals (signal.c)
     uint32_t sigmask;                  // blocked signals (per thread, as on macOS)
+    volatile LONG sig_pending;         // signals for this thread alone (pthread_kill), not yet taken
     uint32_t sig_saved_mask;           // sigsuspend: the mask to restore after the handler
     int sig_use_saved;
     int interrupted;                   // this syscall was cut short by a signal (EINTR, or restart with SA_RESTART)
@@ -216,20 +218,26 @@ const char *bsd_mapping_at(uint64_t addr, uint64_t *off);
 typedef struct { uint64_t base, size, off; char path[160]; } fork_fmap;   // fork hands the table to the child
 int bsd_export_maps(fork_fmap *out, int max);
 void bsd_import_maps(const fork_fmap *in, int n);
-typedef struct { uint64_t addr, len, base, secoff, sec; } fork_fview;   // read-only file views (bsd.c)
+typedef struct { uint64_t addr, len, base, secoff, sec; uint32_t shared, prot; } fork_fview;   // file views (bsd.c)
 int bsd_fview_export(fork_fview *out, int max);
 void bsd_fview_uninherit(void);
 int bsd_fview_import(const fork_fview *in, int n);
 int bsd_fview_free(uint64_t addr, uint64_t len);
 int bsd_fview_writable(uint64_t addr, uint64_t len);
+int bsd_fview_private(uint64_t addr, uint64_t len);
+HANDLE bsd_fview_section(uint64_t addr, uint64_t size, int copy, uint64_t *off);
 
 // xnuwin.c
 void xnuwin_backtrace(uint64_t pc, uint64_t fp);
 void xnuwin_at_exit(void);             // runs on every exit path (reports, flushing)
 // where start-up time goes (-v prints it at exit): QueryPerformanceCounter ticks
+void tmark(const char *what);                // XNUWIN_TIMES=1: "[t] microseconds pid what" on stderr
 static inline uint64_t prof_now(void) { LARGE_INTEGER q; QueryPerformanceCounter(&q); return (uint64_t)q.QuadPart; }
 extern uint64_t prof_start, prof_mmap, prof_patch, prof_fork_copy, prof_mmap_bytes;
 extern int prof_maps;
+
+// procs.c: tells xnuwin-server who this process is, at its start (path NULL: a fork child, its parent's program)
+void procs_announce(swapblk *b, DWORD ppid, const char *path, int argc, char **argv);
 
 // signal.c: POSIX signals. Delivered when a thread leaves a syscall (the gate),
 // through the trampoline libc registered (Apple's _sigtramp), as XNU's sendsig does.
@@ -244,6 +252,10 @@ void sig_init(void);                   // this process's signal mailbox and cons
 void sig_thread_attach(swapblk *b);
 void sig_thread_detach(swapblk *b);
 void sig_raise(int sig);               // a signal for this process, from any thread
+extern volatile LONG sig_stopped;      // the process is stopped (Ctrl-Z, SIGSTOP): each thread waits in sig_park
+void sig_park(void);                   // until SIGCONT, if it is; the threads come here from the gate's exit and from waits
+int sig_job_news(int32_t pid, int options);   // wait4: the status of a child that stopped or went on, not told yet; else 0
+int sig_job_stopped(int32_t pid);      // is that process stopped (ps)
 int sig_syscall(swapblk *b, uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t *val, int *err);
 // at the end of every syscall: deliver a pending signal (does not return if it does)
 void sig_at_exit(swapblk *b, uint32_t num, const int64_t a[6], int64_t val, int err);
@@ -255,10 +267,11 @@ int sig_read(swapblk *b, HANDLE h, void *buf, DWORD n, DWORD *got, BOOL *ok);
 void sig_exec_handoff(void);           // execve: the new process takes over our mailbox
 int sig_exit_code(int sig);            // the exit code of a process killed by sig
 int sig_status_from_code(DWORD code);  // wait4: Darwin status from a child's exit code
-typedef struct { uint64_t acts[32][3]; uint32_t mask; int32_t pgid; } sig_forkstate;
+typedef struct { uint64_t acts[32][3]; uint32_t mask; int32_t pgid, umask; } sig_forkstate;
 void sig_export(swapblk *b, sig_forkstate *s);
 void sig_import(swapblk *b, const sig_forkstate *s);
 void sig_exec_state(char *out, size_t n);   // execve: dispositions and mask for the new image (--sig)
 void sig_set_exec_state(const char *s);
 
 
+unsigned mac_ncpu(void);               // the processors macOS is told of (XNUWIN_NCPU: at most that many)   commpage.c

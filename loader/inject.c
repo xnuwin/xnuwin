@@ -5,7 +5,7 @@
 // macOS path, checked against the file's size and modification time), else
 // from scanning the file now. Each site's bytes are checked again before they
 // change. XNUWIN_INJECT chooses the kinds: a comma list of syscall, gs, sidt,
-// tsd; default all, "none" for none (syscalls arriving another way, such as a
+// tsd, blit (the window server's drawing); default all, "none" for none (syscalls arriving another way, such as a
 // kernel driver, need none of the syscall kinds).
 //
 // The exchanges, all in place and of the same length:
@@ -44,8 +44,10 @@ void inject_init(const char *root) {
             else if (!strcmp(t, "syscall")) kinds |= 1u << SITE_SYSCALL10 | 1u << SITE_SYSCALL7;
             else if (!strcmp(t, "gs")) kinds |= 1u << SITE_GSNEG;
             else if (!strcmp(t, "sidt")) kinds |= 1u << SITE_SIDT;
+            else if (!strcmp(t, "blit")) kinds |= 1u << SITE_BLITBUF;
+            else if (!strcmp(t, "blend")) kinds |= 1u << SITE_BLEND;
             else if (!strcmp(t, "tsd")) kinds |= 1u << SITE_TSD | 1u << SITE_TSDCLEAR;
-            else if (strcmp(t, "none")) LOG("XNUWIN_INJECT: unknown kind \"%s\" (all, none, syscall, gs, sidt, tsd)\n", t);
+            else if (strcmp(t, "none")) LOG("XNUWIN_INJECT: unknown kind \"%s\" (all, none, syscall, gs, sidt, tsd, blit, blend)\n", t);
         }
     }
     snprintf(root_dir, sizeof root_dir, "%s", root);
@@ -245,6 +247,58 @@ static int apply_tsdclear(unsigned char *q, int ti) {
     return 1;
 }
 
+// ---- the window server's vibrantColorMatrix ------------------------------------------------
+// Core Animation's software renderer has no drawing for this compositing filter (its table says plain source-over in slot
+// 0x2a): AppKit's tinted template images, such as Finder's sidebar icons and tag dots, came out black. This is what the
+// Metal one does, and the renderer's own tex_vibrant_color_matrix: what is underneath goes through the matrix, and the
+// source's alpha says how much of that is seen. Runs in macOS's code: no calls, nothing of Windows'.
+// The matrix: the colours' address is 0x130 into the draw's state, that begins with the context; its state is at 0x10
+// in there, and the matrix's address at 0x118 in that (4 columns and the constants: 20 floats).
+static __attribute__((sysv_abi, target("sse4.1"), optimize("no-stack-protector"))) void
+blend_vibrant(uint32_t *out, const uint32_t *under, const uint32_t *src, uint64_t n, const uint8_t *colors) {
+    const uint8_t *ctx = *(const uint8_t *const *)(colors - 0x130), *st = *(const uint8_t *const *)(ctx + 0x10);
+    const float *m = *(const float *const *)(st + 0x118);
+    for (uint64_t i = 0; i < n; i++) {
+        uint32_t s = src[i], d = under[i], a = s >> 24, v = 0;
+        if (!a) { out[i] = d; continue; }
+        if (!m) {                                                            // source over, as before
+            for (int k = 0; k < 32; k += 8) { uint32_t c = (s >> k & 255) + ((d >> k & 255) * (255 - a) + 127) / 255; v |= (c > 255 ? 255 : c) << k; }
+            out[i] = v;
+            continue;
+        }
+        if (d >> 24) {
+            float da = (float)(d >> 24), r = (float)(d >> 16 & 255) / da, g = (float)(d >> 8 & 255) / da, b = (float)(d & 255) / da, c[4];
+            da /= 255.0f;
+            for (int k = 0; k < 4; k++) {
+                float x = m[k] * r + m[4 + k] * g + m[8 + k] * b + m[12 + k] * da + m[16 + k];
+                c[k] = x > 0 ? x < 1 ? x : 1 : 0;
+            }
+            float al = c[3] * 255.0f;
+            v = (uint32_t)(al + 0.5f) << 24 | (uint32_t)(c[0] * al + 0.5f) << 16 | (uint32_t)(c[1] * al + 0.5f) << 8 | (uint32_t)(c[2] * al + 0.5f);
+        }
+        uint32_t o = 0;
+        for (int k = 0; k < 32; k += 8) { int x = (int)(d >> k & 255), y = (int)(v >> k & 255); o |= (uint32_t)(x + (y - x) * (int)a / 255) << k; }
+        out[i] = o;
+    }
+}
+// leaq table(%rip),%r8; movq (%r8,%rax,8),%rax -> call a thunk that gives ours for slot 0x2a
+static int apply_blend(unsigned char *q, int ti) {
+    if (memcmp(q, "\x4C\x8D\x05", 3) || memcmp(q + 7, "\x49\x8B\x04\xC0", 4)) return 0;
+    unsigned char *t = tramp_alloc(ti, 48), *p = t;
+    if (!t) return 0;
+    int32_t disp;
+    memcpy(&disp, q + 3, 4);
+    uint64_t table = (uint64_t)q + 7 + (int64_t)disp, ours = (uint64_t)(void *)blend_vibrant;
+    memcpy(p, "\x49\xB8", 2); memcpy(p + 2, &table, 8); p += 10;            // movabs table,%r8
+    memcpy(p, "\x48\x83\xF8\x2A\x74\x05", 6); p += 6;                       // cmp $0x2a,%rax; je +5
+    memcpy(p, "\x49\x8B\x04\xC0\xC3", 5); p += 5;                           // mov (%r8,%rax,8),%rax; ret
+    memcpy(p, "\x48\xB8", 2); memcpy(p + 2, &ours, 8); p += 10; *p++ = 0xC3;   // movabs ours,%rax; ret
+    int32_t rel = (int32_t)(t - (q + 5));
+    q[0] = 0xE8; memcpy(q + 1, &rel, 4);
+    memcpy(q + 5, "\x66\x0F\x1F\x44\x00\x00", 6);                         // nop6
+    return 1;
+}
+
 // ---- a mapping -------------------------------------------------------------------------
 // p holds the file's bytes [file_off, file_off + len) (one mmap, or the __TEXT of an
 // image the loader mapped itself). The sites inside that range are applied.
@@ -290,7 +344,16 @@ apply:
     free(scanned);
 }
 
+int is_window_server(void) {
+    static int ws = -1;
+    if (ws < 0) ws = strstr(GetCommandLineA(), "/WindowServer\"") != NULL;
+    return ws;
+}
 // The sites inside [file_off, file_off + len) of a file, whose bytes there are at p
+int inject_wants(uint32_t kind) {                          // SITE_BLITBUF, SITE_BLEND: the window server alone (a changed piece of code is a private copy)
+    int ws = is_window_server();
+    return (kinds & (1u << kind)) && ((kind != SITE_BLITBUF && kind != SITE_BLEND) || ws);
+}
 void inject_apply(const char *name, const char *from, const inject_site *sites, int n, uint64_t file_off, unsigned char *p, uint64_t len) {
     if (!kinds || n <= 0) return;
     const char *mac_path = name;
@@ -303,13 +366,15 @@ void inject_apply(const char *name, const char *from, const inject_site *sites, 
     int done[SITE_KINDS] = { 0 }, bad = 0;
     for (int i = 0; i < n; i++) {
         const inject_site *s = &sites[i];
-        if (!(kinds & (1u << s->kind))) continue;
+        if (!inject_wants(s->kind)) continue;
         if (s->off < file_off || s->off + s->len > file_off + len) continue;   // not in this mapping
         unsigned char *q = p + (s->off - file_off);
         uint64_t avail = file_off + len - s->off;
         int ok = s->kind == SITE_SYSCALL10 ? apply_syscall10(q, ti) : s->kind == SITE_SYSCALL7 ? apply_syscall7(q, ti) :
                  s->kind == SITE_GSNEG ? apply_gsneg(q) : s->kind == SITE_SIDT ? apply_sidt(q, s->len, avail) :
-                 s->kind == SITE_TSD ? apply_tsd(q, ti) : s->kind == SITE_TSDCLEAR ? apply_tsdclear(q, ti) : 0;
+                 s->kind == SITE_TSD ? apply_tsd(q, ti) : s->kind == SITE_TSDCLEAR ? apply_tsdclear(q, ti) :
+                 s->kind == SITE_BLEND ? apply_blend(q, ti) :
+                 s->kind == SITE_BLITBUF && inject_match_blitbuf(q, avail) ? (q[2] = 0x00, q[4] = 0x04, 1) : 0;
         if (ok) done[s->kind]++; else bad++;
     }
     VirtualProtect(p, len, old, &tmp);
