@@ -102,18 +102,85 @@ static void get_backbufs(void) {
     for (int i = 0; i < NBUF; i++) CHECK(IDXGISwapChain3_GetBuffer(swap, i, &IID_ID3D12Resource, (void **)&backbuf[i]), "GetBuffer");
 }
 
-// The mode: the back buffers are the framebuffer's size (DXGI stretches them to the window)
+// One framebuffer pixel is one screen pixel, always: nothing is stretched. The back buffers are the part of the framebuffer
+// the window shows, view_w x view_h from (view_x, view_y) on. The window never gets larger than the framebuffer; in a smaller
+// one (a small screen) the view goes along with the mouse: its left edge shows the left edge, its right edge the right one.
+static uint32_t view_w, view_h, view_x, view_y;
+static DWORD wnd_style = WS_OVERLAPPEDWINDOW;
+static void view_size(uint32_t *w, uint32_t *h) {
+    RECT r; GetClientRect(wnd, &r);
+    *w = r.right > 0 ? (uint32_t)r.right : view_w ? view_w : 1; *h = r.bottom > 0 ? (uint32_t)r.bottom : view_h ? view_h : 1;   // minimized: as before
+    if (*w > cur_w) *w = cur_w;
+    if (*h > cur_h) *h = cur_h;
+}
+static void view_mouse(int x, int y) {                      // the mouse is at (x, y) in the window
+    int mx = (int)(cur_w - view_w), my = (int)(cur_h - view_h);
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    view_x = view_w > 1 ? (uint32_t)((int64_t)mx * x / (view_w - 1)) : 0; view_y = view_h > 1 ? (uint32_t)((int64_t)my * y / (view_h - 1)) : 0;
+    if ((int)view_x > mx) view_x = (uint32_t)mx;
+    if ((int)view_y > my) view_y = (uint32_t)my;
+}
+static void frame_size(uint32_t w, uint32_t h, int *ow, int *oh) {   // a window with a w x h picture, its frame included
+    RECT r = { 0, 0, (LONG)w, (LONG)h };
+    BOOL (WINAPI *adj)(LPRECT, DWORD, BOOL, DWORD, UINT) = (BOOL (WINAPI *)(LPRECT, DWORD, BOOL, DWORD, UINT))(void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "AdjustWindowRectExForDpi");
+    UINT (WINAPI *dpi)(HWND) = (UINT (WINAPI *)(HWND))(void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow");
+    if (adj && dpi) adj(&r, wnd_style, FALSE, 0, dpi(wnd)); else AdjustWindowRect(&r, wnd_style, FALSE);
+    *ow = r.right - r.left; *oh = r.bottom - r.top;
+}
+static void place_window(void) {                            // the picture's size; the whole monitor when it is that size; else no more than fits
+    MONITORINFO mi = { sizeof mi };
+    GetMonitorInfoW(MonitorFromWindow(wnd, MONITOR_DEFAULTTOPRIMARY), &mi);
+    RECT cr; GetClientRect(wnd, &cr);
+    if (hdr->follow && swap && cr.right - (LONG)cur_w >= 0 && cr.right - (LONG)cur_w < 2 && cr.bottom - (LONG)cur_h >= 0 && cr.bottom - (LONG)cur_h < 2) return;   // the size it asked for
+    if (hdr->follow && swap && (cr.right != (LONG)cur_w || cr.bottom != (LONG)cur_h) && hdr->want_w) return;   // it has another by now, and will ask again
+    int full = (LONG)cur_w == mi.rcMonitor.right - mi.rcMonitor.left && (LONG)cur_h == mi.rcMonitor.bottom - mi.rcMonitor.top;
+    wnd_style = full ? WS_POPUP : WS_OVERLAPPEDWINDOW;
+    SetWindowLongW(wnd, GWL_STYLE, (LONG)(wnd_style | (GetWindowLongW(wnd, GWL_STYLE) & WS_VISIBLE)));
+    int w, h, x = mi.rcMonitor.left, y = mi.rcMonitor.top;
+    frame_size(cur_w, cur_h, &w, &h);
+    if (!full) {
+        int ww = mi.rcWork.right - mi.rcWork.left, wh = mi.rcWork.bottom - mi.rcWork.top;
+        if (w > ww) w = ww;
+        if (h > wh) h = wh;
+        x = mi.rcWork.left + (ww - w) / 2; y = mi.rcWork.top + (wh - h) / 2;
+    }
+    SetWindowPos(wnd, NULL, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+}
+static void view_resize(void) {                             // the window has another size: so have the back buffers, and soon macOS's screen
+    RECT cr; GetClientRect(wnd, &cr);
+    if (hdr->follow && swap && !IsIconic(wnd) && cr.right > 0 && cr.bottom > 0) { hdr->want_w = (uint32_t)cr.right; hdr->want_h = (uint32_t)cr.bottom; }
+    uint32_t w, h; view_size(&w, &h);
+    if (w == view_w && h == view_h) {
+        if (view_x > cur_w - w) view_x = cur_w - w;         // the framebuffer got smaller
+        if (view_y > cur_h - h) view_y = cur_h - h;
+        return;
+    }
+    if (swap) {
+        gpu_wait();
+        release_backbufs();
+        CHECK(IDXGISwapChain3_ResizeBuffers(swap, NBUF, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT), "ResizeBuffers");
+        get_backbufs();
+    }
+    view_w = w; view_h = h;
+    POINT m; GetCursorPos(&m); ScreenToClient(wnd, &m); view_mouse(m.x, m.y);
+    fprintf(stderr, "xnuwin-display: the window shows %ux%u of %ux%u, pixel for pixel\n", w, h, cur_w, cur_h);
+}
+
 static void apply_mode(void) {
     uint32_t w = hdr->width, h = hdr->height, row = hdr->row_bytes;
     if (!w || !h || row < w * 4 || row % XWD_ROW_ALIGN || XWD_FB_OFFSET + (uint64_t)row * h > hdr->section_size)
         FAIL("bad mode %ux%u, %u bytes a row (section %llu)\n", w, h, row, (unsigned long long)hdr->section_size);
     cur_gen = hdr->mode_gen;
     if (w == cur_w && h == cur_h && row == cur_row) return;
+    cur_w = w; cur_h = h; cur_row = row;
+    place_window();
+    view_resize();
     if (!swap) {
         DXGI_SWAP_CHAIN_DESC1 sd = {0};
-        sd.Width = w; sd.Height = h; sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM; sd.SampleDesc.Count = 1;
+        sd.Width = view_w; sd.Height = view_h; sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM; sd.SampleDesc.Count = 1;
         sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; sd.BufferCount = NBUF;
-        sd.Scaling = DXGI_SCALING_STRETCH; sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD; sd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+        sd.Scaling = DXGI_SCALING_NONE; sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD; sd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
         sd.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
         IDXGISwapChain1 *s1;
         CHECK(IDXGIFactory4_CreateSwapChainForHwnd(factory, (IUnknown *)queue, wnd, &sd, NULL, NULL, &s1), "CreateSwapChainForHwnd");
@@ -122,16 +189,8 @@ static void apply_mode(void) {
         IDXGIFactory4_MakeWindowAssociation(factory, wnd, DXGI_MWA_NO_ALT_ENTER);
         IDXGISwapChain3_SetMaximumFrameLatency(swap, 1);
         frame_wait = IDXGISwapChain3_GetFrameLatencyWaitableObject(swap);
-    } else {
-        gpu_wait();
-        release_backbufs();
-        CHECK(IDXGISwapChain3_ResizeBuffers(swap, NBUF, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT), "ResizeBuffers");
+        get_backbufs();
     }
-    get_backbufs();
-    cur_w = w; cur_h = h; cur_row = row;
-    RECT r = { 0, 0, (LONG)w, (LONG)h };
-    AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
-    SetWindowPos(wnd, NULL, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     fprintf(stderr, "xnuwin-display: mode %ux%u, %u bytes a row\n", w, h, row);
 }
 
@@ -162,11 +221,12 @@ static void frame(ID3D12Resource *rb) {
     src.PlacedFootprint.Footprint.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     src.PlacedFootprint.Footprint.Width = cur_w; src.PlacedFootprint.Footprint.Height = cur_h;
     src.PlacedFootprint.Footprint.Depth = 1; src.PlacedFootprint.Footprint.RowPitch = cur_row;
-    ID3D12GraphicsCommandList_CopyTextureRegion(list, &dst, 0, 0, 0, &src, NULL);
+    D3D12_BOX part = { view_x, view_y, 0, view_x + view_w, view_y + view_h, 1 };
+    ID3D12GraphicsCommandList_CopyTextureRegion(list, &dst, 0, 0, 0, &src, &part);
     if (rb) {
         barrier(backbuf[i], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
         D3D12_TEXTURE_COPY_LOCATION rd = src, bs = dst;
-        rd.pResource = rb;
+        rd.pResource = rb; rd.PlacedFootprint.Footprint.Width = view_w; rd.PlacedFootprint.Footprint.Height = view_h;
         ID3D12GraphicsCommandList_CopyTextureRegion(list, &rd, 0, 0, 0, &bs, NULL);
         barrier(backbuf[i], D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
     } else barrier(backbuf[i], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
@@ -246,19 +306,97 @@ static void push(uint32_t type, uint32_t code, int32_t x, int32_t y, int32_t dx,
 static void to_fb(HWND h, LPARAM lp, int screen, int32_t *x, int32_t *y) {   // window client -> framebuffer pixels
     POINT p = { (short)LOWORD(lp), (short)HIWORD(lp) };
     if (screen) ScreenToClient(h, &p);
-    RECT r; GetClientRect(h, &r);
-    int cw = r.right > 0 ? r.right : 1, ch = r.bottom > 0 ? r.bottom : 1;
-    *x = (int32_t)((int64_t)p.x * (int64_t)cur_w / cw); *y = (int32_t)((int64_t)p.y * (int64_t)cur_h / ch);
+    view_mouse(p.x, p.y);
+    *x = p.x + (int32_t)view_x; *y = p.y + (int32_t)view_y;
     if (*x < 0) *x = 0;
     if (*y < 0) *y = 0;
     if (cur_w && *x >= (int32_t)cur_w) *x = (int32_t)cur_w - 1;
     if (cur_h && *y >= (int32_t)cur_h) *y = (int32_t)cur_h - 1;
 }
 
+// ---- while macOS starts ----
+// Its window stays dark for a minute, on a new installation for several: until the desktop's first window is in
+// xnuwin-winlist's list, a small panel in the middle says so, with the time. (A window of its own: what GDI draws
+// into the big one is hidden by the swap chain.)
+static HWND note;
+static ULONGLONG note_t0;
+static FILETIME note_since;
+static char note_list[MAX_PATH];
+static int dpi_of(HWND h) {
+    UINT (WINAPI *dpi)(HWND) = (UINT (WINAPI *)(HWND))(void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow");
+    return dpi ? (int)dpi(h) : 96;
+}
+static LRESULT CALLBACK noteproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+    if (m == WM_NCHITTEST) return HTTRANSPARENT;
+    if (m != WM_PAINT) return DefWindowProcW(h, m, wp, lp);
+    PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
+    RECT r; GetClientRect(h, &r);
+    int dpi = dpi_of(h), s = (int)((GetTickCount64() - note_t0) / 1000);
+    HBRUSH b = CreateSolidBrush(RGB(38, 38, 40)); FillRect(dc, &r, b); DeleteObject(b);
+    SetBkMode(dc, TRANSPARENT);
+    for (int i = 0; i < 2; i++) {
+        WCHAR t[160];
+        if (i == 0) swprintf(t, 160, L"macOS is starting   %d:%02d", s / 60, s % 60);
+        else swprintf(t, 160, s < 75 ? L"The desktop appears here in about a minute." : L"The first start takes several minutes: macOS lists all its apps, once.");
+        HFONT f = CreateFontW(-MulDiv(i ? 14 : 22, dpi, 96), 0, 0, 0, i ? 400 : 600, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI"), o = SelectObject(dc, f);
+        SetTextColor(dc, i ? RGB(190, 190, 195) : RGB(255, 255, 255));
+        RECT q = { r.left, MulDiv(i ? 64 : 24, dpi, 96), r.right, r.bottom };
+        DrawTextW(dc, t, -1, &q, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(dc, o); DeleteObject(f);
+    }
+    EndPaint(h, &ps);
+    return 0;
+}
+static int desktop_there(void) {                            // an app's window in the list, written since we started
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    if (!GetFileAttributesExA(note_list, GetFileExInfoStandard, &a) || CompareFileTime(&a.ftLastWriteTime, &note_since) < 0) return 0;
+    FILE *f = fopen(note_list, "r");
+    if (!f) return 0;
+    char ln[512]; int there = 0;
+    while (fgets(ln, sizeof ln, f)) { ln[strcspn(ln, "\r\n")] = 0; size_t n = strlen(ln); if (n && !(n > 13 && !strcmp(ln + n - 13, "Window Server"))) there = 1; }
+    fclose(f);
+    return there;
+}
+static void note_place(void) {
+    RECT r; GetClientRect(wnd, &r); POINT p = { r.right / 2, r.bottom / 2 }; ClientToScreen(wnd, &p);
+    int dpi = dpi_of(wnd), w = MulDiv(520, dpi, 96), t = MulDiv(112, dpi, 96);
+    SetWindowPos(note, NULL, p.x - w / 2, p.y - t / 2, w, t, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+static void note_open(HINSTANCE me) {
+    const char *root = getenv("XNUWIN_ROOT");
+    if (!root || !*root) return;
+    snprintf(note_list, sizeof note_list, "%s\\private\\var\\run\\xnuwin-windows", root);
+    GetSystemTimeAsFileTime(&note_since); note_t0 = GetTickCount64();
+    WNDCLASSW wc = {0}; wc.lpfnWndProc = noteproc; wc.hInstance = me; wc.lpszClassName = L"xnuwin-starting"; wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+    RegisterClassW(&wc);
+    note = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, wc.lpszClassName, L"", WS_POPUP | WS_DISABLED, 0, 0, 10, 10, wnd, NULL, me, NULL);
+    note_place(); ShowWindow(note, SW_SHOWNOACTIVATE);
+    SetWindowTextW(wnd, L"xnuwin: macOS is starting");
+    // started by a program that shows the progress itself: behind the other windows until the desktop is there
+    if (getenv("XNUWIN_DISPLAY_BEHIND")) SetWindowPos(wnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+static void note_tick(void) {                               // each picture: the place; each second: the time, and is it over?
+    static ULONGLONG last;
+    if (!note) return;
+    note_place();
+    if (GetTickCount64() - last < 1000) return;
+    last = GetTickCount64();
+    if (desktop_there() || last - note_t0 > 40 * 60 * 1000) { DestroyWindow(note); note = NULL; SetWindowTextW(wnd, L"xnuwin"); if (getenv("XNUWIN_DISPLAY_BEHIND")) SetWindowPos(wnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); return; }
+    InvalidateRect(note, NULL, FALSE);
+}
+
 static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     int32_t x, y;
     switch (m) {
     case WM_CLOSE: quit = 1; return 0;
+    case WM_GETMINMAXINFO: if (cur_w && !hdr->follow) {                      // no larger than the picture: nothing to stretch it for
+        MINMAXINFO *mm = (MINMAXINFO *)lp; int w, h1;
+        frame_size(cur_w, cur_h, &w, &h1);
+        mm->ptMaxTrackSize.x = w; mm->ptMaxTrackSize.y = h1;
+        if (mm->ptMaxSize.x > w) mm->ptMaxSize.x = w;
+        if (mm->ptMaxSize.y > h1) mm->ptMaxSize.y = h1;
+    } return 0;
+    case WM_DPICHANGED: if (cur_w) place_window(); return 0;       // on a monitor with another scale: the frame's size, not the picture's
     case WM_MOUSEMOVE: to_fb(h, lp, 0, &x, &y); push(XWD_EV_MOVE, 0, x, y, 0, 0, 0); return 0;
     case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_RBUTTONDOWN: case WM_RBUTTONUP: case WM_MBUTTONDOWN: case WM_MBUTTONUP: {
         uint32_t b = (m == WM_LBUTTONDOWN || m == WM_LBUTTONUP) ? 0 : (m == WM_RBUTTONDOWN || m == WM_RBUTTONUP) ? 1 : 2;
@@ -323,6 +461,9 @@ int main(int argc, char **argv) {
     }
     hdr->display_pid = GetCurrentProcessId();
 
+    BOOL (WINAPI *dpi)(HANDLE) = (BOOL (WINAPI *)(HANDLE))(void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetProcessDpiAwarenessContext");
+    if (dpi) dpi((HANDLE)-4);                         // per-monitor v2: 1 framebuffer pixel = 1 screen pixel
+
     // XNUWIN_SEAMLESS: each macOS window as a Windows window (seamless.c), from xnuwin-winlist's list of them;
     // the value is the list's Windows path, or 1 for %USERPROFILE%\.macos\private\var\run\xnuwin-windows
     char seam_path[MAX_PATH] = "";
@@ -330,22 +471,21 @@ int main(int argc, char **argv) {
     if (seam && *seam && strcmp(seam, "0")) {
         if (!strcmp(seam, "1")) snprintf(seam_path, sizeof seam_path, "%s\\.macos\\private\\var\\run\\xnuwin-windows", getenv("USERPROFILE") ? getenv("USERPROFILE") : ".");
         else snprintf(seam_path, sizeof seam_path, "%s", seam);
-        BOOL (WINAPI *dpi)(HANDLE) = (BOOL (WINAPI *)(HANDLE))(void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetProcessDpiAwarenessContext");
-        if (dpi) dpi((HANDLE)-4);                         // per-monitor v2: 1 framebuffer pixel = 1 screen pixel
     }
 
     // the window
     WNDCLASSW wc = {0};
     wc.lpfnWndProc = wndproc; wc.hInstance = GetModuleHandleW(NULL); wc.lpszClassName = L"xnuwin-display";
-    wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+    wc.hCursor = LoadCursor(NULL, IDC_ARROW); wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
     RegisterClassW(&wc);
     wnd = CreateWindowExW(0, wc.lpszClassName, L"xnuwin", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 640, 480,
                           NULL, NULL, wc.hInstance, NULL);
-    if (!seam_path[0]) ShowWindow(wnd, SW_SHOWNOACTIVATE);
+    if (!seam_path[0]) { ShowWindow(wnd, SW_SHOWNOACTIVATE); if (!test) note_open(wc.hInstance); }
     else seamless_init(seam_path, hdr, view, push);
 
     // the device
     CHECK(CreateDXGIFactory2(0, &IID_IDXGIFactory4, (void **)&factory), "CreateDXGIFactory2");
+    if (getenv("XNUWIN_WARP")) warp = 1;       // no graphics card: it is busy with something else
     IDXGIAdapter1 *ad = NULL;
     if (warp) CHECK(IDXGIFactory4_EnumWarpAdapter(factory, &IID_IDXGIAdapter1, (void **)&ad), "EnumWarpAdapter");
     else if (adapter >= 0 && IDXGIFactory4_EnumAdapters1(factory, (UINT)adapter, &ad) != S_OK) FAIL("no adapter %d\n", adapter);
@@ -386,6 +526,7 @@ int main(int argc, char **argv) {
             InterlockedIncrement64((LONG64 *)&hdr->vblank);
             seamless_tick();
         } else {
+            view_resize(); note_tick();
             WaitForSingleObjectEx(frame_wait, 1000, TRUE);
             frame(NULL);
         }
@@ -415,10 +556,10 @@ int main(int argc, char **argv) {
         frame(rb);
         uint8_t *p; D3D12_RANGE all = { 0, (SIZE_T)cur_row * cur_h };
         CHECK(ID3D12Resource_Map(rb, 0, &all, (void **)&p), "readback Map");
-        for (uint32_t y = 0; y < cur_h; y++)
-            if (memcmp(p + (size_t)y * cur_row, view + XWD_FB_OFFSET + (size_t)y * cur_row, (size_t)cur_w * 4)) { if (!bad++) fprintf(stderr, "xnuwin-display: row %u differs\n", y); }
+        for (uint32_t y = 0; y < view_h; y++)
+            if (memcmp(p + (size_t)y * cur_row, view + XWD_FB_OFFSET + (size_t)(view_y + y) * cur_row + view_x * 4, (size_t)view_w * 4)) { if (!bad++) fprintf(stderr, "xnuwin-display: row %u differs\n", y); }
         ID3D12Resource_Unmap(rb, 0, NULL);
-        fprintf(stderr, "xnuwin-display: verify %ux%u %s: %s\n", cur_w, cur_h, zero_copy ? "zero-copy" : "cpu-copy",
+        fprintf(stderr, "xnuwin-display: verify %ux%u of %ux%u %s: %s\n", view_w, view_h, cur_w, cur_h, zero_copy ? "zero-copy" : "cpu-copy",
                 bad ? "FAILED" : "back buffer matches VRAM");
     }
     hdr->display_pid = 0;

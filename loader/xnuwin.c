@@ -131,6 +131,17 @@ static LONG CALLBACK veh(PEXCEPTION_POINTERS ep) {
                 ep->ExceptionRecord->ExceptionInformation[0] ? "writing" : "reading",
                 (unsigned long long)ep->ExceptionRecord->ExceptionInformation[1]);
     fprintf(stderr, "\n");
+    if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->ExceptionInformation[1] > 0xFFFF) {
+        // the memory around the bad address: a guard, a hole, or a block's end (state 1000 committed, 2000 reserved, 10000 free)
+        uint64_t at = ep->ExceptionRecord->ExceptionInformation[1];
+        MEMORY_BASIC_INFORMATION m;
+        for (int k = -1; k <= 1; k++) {
+            uint64_t q = k < 0 ? (at & ~0xFFFull) - 0x1000 : k == 0 ? at : (at & ~0xFFFull) + 0x1000;
+            if (VirtualQuery((void *)(uintptr_t)q, &m, sizeof m))
+                fprintf(stderr, "  memory %s: 0x%llX+0x%llX state %lx protection %lx, allocation 0x%llX\n", k < 0 ? "before" : k ? "after " : "there ",
+                        (unsigned long long)(uintptr_t)m.BaseAddress, (unsigned long long)m.RegionSize, m.State, m.Protect, (unsigned long long)(uintptr_t)m.AllocationBase);
+        }
+    }
     {                                  // which program (the end of the command line: the macOS path and its arguments)
         const char *cl = GetCommandLineA(), *ep = strstr(cl, "--exec-path");
         const char *show = ep ? ep : (strlen(cl) > 200 ? cl + strlen(cl) - 200 : cl);
