@@ -318,19 +318,58 @@ static DWORD vm_prot_to_win(int p) {
 // vPremultipliedAlphaBlendWithPermute_RGBA8888_CV_avx2 (drawing a layer into a new buffer) then reads its row
 // pointer as pixels (Terminal crashed reading 0x2c002c002c002c) or loops on a row count gone huge (Terminal hung).
 // The WindowServer failures below are the same. Until lazy memory takes no faults, apps (run from an .app bundle:
-// they draw) commit at once; daemons stay lazy for the commit they save.
+// they draw) commit at once; daemons stay lazy for the commit they save. So do the others that draw: extensions
+// (wallpaper, widgets), Quick Look, sips, and iconservicesagent, which crashed in that function at every icon (held after
+// five crashes: no icons, and System Settings waited for it with no window). And the video decoder's and encoder's
+// services: VCPHEVC, decoding a HEIC picture, crashed at a different place each time.
 // Which tags: 52 and up (CGImage, CoreGraphics' data and shared memory, dyld, libdispatch, IOSurface, ...). Below
 // that, lazy memory breaks WindowServer (the red zone): with 51 (VM_MEMORY_LAYERKIT, CoreAnimation's)
 // its software compositor reads a NULL (vAlpha_Blend, address 0x88) on every run; with 0-49 (malloc's, untagged,
 // Foundation's...) it now and then waits for good on a dispatch group in CompositorSW::CompositeLayersToDestination,
 // its worker threads idle. XNUWIN_LAZY_TAGS=lo-hi picks the lazy tags instead (debugging); XNUWIN_EAGER_MEMORY: none.
+// Any other process: from when it has vImage loaded (draws(): dyld's list of images, looked at again when it grew).
+// secinitd draws an icon for an app's container, and crashed the same way: no sandboxed app started after that.
+static int draws(void) {
+    extern uint64_t xnuwin_dyld_info_addr;
+    extern void mem_commit_lazy(uint64_t below);
+    static volatile LONG yes, seen;
+    if (yes) return 1;
+    const uint8_t *ai = (const uint8_t *)(uintptr_t)xnuwin_dyld_info_addr;
+    if (!ai) return 0;
+    LONG n = *(const volatile LONG *)(ai + 4), i = seen;
+    const uint64_t *arr = *(const uint64_t *const volatile *)(ai + 8);
+    if (n == i || !arr) return 0;                  // (dyld clears the pointer while it changes the list)
+    if (n < i) i = 0;
+    for (; i < n; i++) {
+        char p[256]; SIZE_T got = 0; uint64_t e[3];
+        if (!ReadProcessMemory(GetCurrentProcess(), arr + 3 * i, e, sizeof e, &got) || !e[1]) return 0;
+        for (size_t k = 0; k < sizeof p - 1; k += got) {      // the path may end near an unreadable page
+            size_t room = 0x1000 - ((e[1] + k) & 0xFFF); if (room > sizeof p - 1 - k) room = sizeof p - 1 - k;
+            if (!ReadProcessMemory(GetCurrentProcess(), (const void *)(uintptr_t)(e[1] + k), p + k, room, &got) || !got) { p[k] = 0; break; }
+            p[k + got] = 0;
+            if (memchr(p + k, 0, got)) break;
+        }
+        if (strstr(p, "/vImage.framework/")) {
+            if (!InterlockedExchange(&yes, 1)) mem_commit_lazy(64ull << 20);
+            return 1;
+        }
+    }
+    seen = n;
+    return 0;
+}
 static int lazy_tag(uint32_t flags) {
     uint32_t tag = flags >> 24;
     if (tag == VM_MEMORY_STACK || getenv("XNUWIN_EAGER_MEMORY")) return 0;
     static int app = -1;
-    if (app < 0) app = strstr(GetCommandLineA(), ".app/Contents/MacOS/") != NULL && !getenv("XNUWIN_LAZY_TAGS");
+    if (app < 0) {
+        const char *c = GetCommandLineA();
+        app = (strstr(c, ".app/Contents/MacOS/") || strstr(c, ".appex/Contents/MacOS/") || strstr(c, "/iconservicesagent") ||
+               strstr(c, "/usr/bin/sips") || strstr(c, "/usr/bin/qlmanage") || strstr(c, "QuickLook") ||
+               strstr(c, "/VTDecoderXPCService") || strstr(c, "/VTEncoderXPCService")) && !getenv("XNUWIN_LAZY_TAGS");
+    }
     if (app) return 0;
     const char *only = getenv("XNUWIN_LAZY_TAGS");
+    if (!only && draws()) return 0;
     if (only) { int lo = atoi(only), hi = strchr(only, '-') ? atoi(strchr(only, '-') + 1) : lo; return (int)tag >= lo && (int)tag <= hi; }
     // malloc's regions (tiny 1 MB, small 8 MB) too, in every process but WindowServer, which breaks with the tags
     // below 52 lazy (malloc's, CoreAnimation's): about 9 MB of commit a process
@@ -622,8 +661,94 @@ static int local_iokit_map(swapblk *b, const uint8_t *msg, uint32_t send_size, u
     memcpy(rcv + 44, &size, 8);
     return 1;
 }
+// mach_vm_remap with copy = FALSE of writable memory: one memory at two addresses. AttributeGraph (SwiftUI's engine)
+// grows its table so: it maps four times the size, remaps the old table over its start, and goes on writing through
+// pointers into the old one. With a copy those writes were lost (System Settings: "attribute failed to set an initial
+// value"; Calculator: a free list that led to itself, 100 % CPU, no window).
+// Windows shares only sections: the source's memory becomes one in place (make_shareable), and the target is a row of
+// views of it, then private memory for what is left of the target's allocation (placeholders let one range hold both).
+// Growing again finds the source made of such pieces. 1: done, *at the address; 0: not possible here.
+static int share_piece(uint64_t a, uint64_t *left, uint64_t *off, HANDLE *dup) {     // the section view at a: bytes from a to its end
+    int ok = 0;
+    AcquireSRWLockShared(&shared_lock);
+    for (int i = 0; i < SHARED_MAX && !ok; i++)
+        if (shared_views[i].addr && a >= shared_views[i].addr && a < shared_views[i].addr + shared_views[i].size) {
+            *left = shared_views[i].addr + shared_views[i].size - a;
+            *off = a - shared_views[i].addr + shared_views[i].secoff;
+            ok = DuplicateHandle(GetCurrentProcess(), shared_views[i].sec, GetCurrentProcess(), dup, 0, FALSE, DUPLICATE_SAME_ACCESS);
+        }
+    ReleaseSRWLockShared(&shared_lock);
+    return ok;
+}
+typedef PVOID (WINAPI *remap_va2_t)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER *, ULONG);
+typedef PVOID (WINAPI *remap_mv3_t)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER *, ULONG);
+static int remap_shared(uint64_t src, uint64_t size, uint64_t *at, int anywhere) {
+    static remap_va2_t va2; static remap_mv3_t mv3;
+    if (!mv3) {
+        HMODULE kb = GetModuleHandleA("kernelbase.dll");
+        va2 = (remap_va2_t)(void *)GetProcAddress(kb, "VirtualAlloc2"); mv3 = (remap_mv3_t)(void *)GetProcAddress(kb, "MapViewOfFile3");
+    }
+    uint64_t dst = anywhere ? 0 : *at, total = size;
+    if (!va2 || !mv3 || ((src | size | dst) & 0xFFFF)) return 0;
+    struct { uint64_t len, off; HANDLE sec; } pc[32];
+    int n = 0;
+    uint8_t *rest = NULL;
+    for (uint64_t a = src; a < src + size; n++) {              // the source, as sections
+        uint64_t left, off;
+        if (n == 32) goto fail;
+        if (!share_piece(a, &left, &off, &pc[n].sec)) {
+            uint64_t o;
+            if (!make_shareable(a, 1, 0, &o) || !share_piece(a, &left, &off, &pc[n].sec)) goto fail;
+        }
+        if (left > src + size - a) left = src + size - a;
+        if ((left | off) & 0xFFFF) { n++; goto fail; }
+        pc[n].len = left; pc[n].off = off;
+        a += left;
+    }
+    if (!anywhere) {                                           // the target's allocation gives way (its tail is kept)
+        MEMORY_BASIC_INFORMATION m;
+        if (!VirtualQuery((void *)dst, &m, sizeof m)) goto fail;
+        if (m.State != MEM_FREE) {
+            if (m.Type != MEM_PRIVATE || (uint64_t)m.AllocationBase != dst) goto fail;
+            uint64_t e = dst;
+            while (VirtualQuery((void *)e, &m, sizeof m) && (uint64_t)m.AllocationBase == dst && m.State != MEM_FREE) e += m.RegionSize;
+            total = e - dst;
+            if (total < size || (total & 0xFFFF)) goto fail;
+            if (total > size) {
+                mem_commit_range(dst + size, total - size);
+                SIZE_T got = 0;
+                rest = malloc((size_t)(total - size));
+                if (!rest || !ReadProcessMemory(GetCurrentProcess(), (void *)(dst + size), rest, (SIZE_T)(total - size), &got)) { free(rest); goto fail; }
+            }
+            mem_untrack(dst);
+            VirtualFree((void *)dst, 0, MEM_RELEASE);
+        }
+    }
+    uint64_t base = (uint64_t)(uintptr_t)va2(GetCurrentProcess(), (void *)dst, (SIZE_T)total, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, NULL, 0);
+    if (!base) { LOG("mach_vm_remap: no room at 0x%llx (error %lu)\n", (unsigned long long)dst, GetLastError()); free(rest); goto fail; }
+    uint64_t a = base;
+    for (int i = 0; i < n; i++) {
+        if (a + pc[i].len < base + total) VirtualFree((void *)a, (SIZE_T)pc[i].len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);   // split off
+        if (mv3(pc[i].sec, GetCurrentProcess(), (void *)a, pc[i].off, (SIZE_T)pc[i].len, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, NULL, 0) != (void *)a)
+            LOG("mach_vm_remap: no view at 0x%llx + 0x%llx (error %lu)\n", (unsigned long long)a, (unsigned long long)pc[i].len, GetLastError());
+        shared_add_at(a, pc[i].len, pc[i].sec, pc[i].off);
+        a += pc[i].len;
+    }
+    if (total > size) {
+        if (va2(GetCurrentProcess(), (void *)a, (SIZE_T)(total - size), MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, NULL, 0) == (void *)a) {
+            memcpy((void *)a, rest, (size_t)(total - size));
+            mem_track(a, total - size, MR_ANON);
+        } else LOG("mach_vm_remap: no memory at 0x%llx (error %lu)\n", (unsigned long long)a, GetLastError());
+        free(rest);
+    }
+    *at = base;
+    return 1;
+fail:
+    while (n-- > 0) CloseHandle(pc[n].sec);
+    return 0;
+}
 // mach_vm_remap (4813) within this task: the source pages copied to the target (fixed, overwriting, or anywhere),
-// with the source's protection. libobjc places a copy of its trampoline code page next to a data page so
+// with the source's protection (writable memory with copy = FALSE is shared instead: remap_shared). libobjc places a copy of its trampoline code page next to a data page so
 // (imp_implementationWithBlock); for read-only code a copy means the same as a shared mapping.
 static int local_vm_remap(const uint8_t *msg, uint32_t send_size, uint8_t *rcv, uint32_t rcv_size, uint32_t option) {
     const mach_msg_header_t *h = (const void *)msg;
@@ -639,9 +764,14 @@ static int local_vm_remap(const uint8_t *msg, uint32_t send_size, uint8_t *rcv, 
     if (!(flags & 1)) mem_prepare(addr, size, 1);
     if (!size || !VirtualQuery((void *)src, &mi, sizeof mi) || mi.State != MEM_COMMIT) { mig_error_reply(rcv, reply_port, 4813, 1); return 1; }
     DWORD sprot = mi.Protect & 0xff, old;
-    uint8_t *tmp = malloc((size_t)size);
-    memcpy(tmp, (void *)src, (size_t)size);
+    uint8_t *tmp = NULL;
     void *dst;
+    if (sprot == PAGE_READWRITE && !*(const uint32_t *)(msg + 84)) {
+        if (remap_shared(src, size, &addr, flags & 1)) { dst = (void *)(uintptr_t)addr; goto done; }
+        LOG("mach_vm_remap: 0x%llx (0x%llx bytes) copied, not shared\n", (unsigned long long)src, (unsigned long long)size);
+    }
+    tmp = malloc((size_t)size);
+    memcpy(tmp, (void *)src, (size_t)size);
     if (flags & 1) dst = VirtualAlloc(NULL, (SIZE_T)size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);             // VM_FLAGS_ANYWHERE
     else {
         dst = (void *)addr;
@@ -653,6 +783,7 @@ static int local_vm_remap(const uint8_t *msg, uint32_t send_size, uint8_t *rcv, 
     free(tmp);
     VirtualProtect(dst, (SIZE_T)size, sprot, &old);
     FlushInstructionCache(GetCurrentProcess(), dst, (SIZE_T)size);
+done:;
     int cur = sprot == PAGE_EXECUTE_READ ? 5 : sprot == PAGE_EXECUTE_READWRITE ? 7 : sprot == PAGE_READONLY ? 1 : 3;
     static const uint8_t ndr[8] = { 0, 0, 0, 0, 1, 0, 0, 0 };
     memset(rcv, 0, 52);
@@ -933,8 +1064,67 @@ out:
 // ---- mach_msg: OOL memory travels inline over the pipe ---------------------------------
 static int is_send_error(int64_t kr) { return kr >= 0x10000000 && kr < 0x10004000; }
 
+// IOSurfaceClientLock and Unlock (traps 2 and 3 of an IOSurfaceRoot connection: id, options, &seed) read or raise the seed in the
+// surface's shared page. WindowServer does both for each rectangle it draws, hundreds for a picture, and a question to the server
+// takes about 0.1 ms. So the first lock of a surface gets the page too, and the next ones are done here.
+static struct { uint32_t conn, id; uint8_t *page; } surf[256];
+static SRWLOCK surf_lock = SRWLOCK_INIT;
+static int surf_trap(uint32_t conn, uint32_t index, uint32_t id, uint64_t options, uint64_t out) {
+    int hit = 0, i = (int)((id ^ id >> 8) % 256);
+    AcquireSRWLockShared(&surf_lock);
+    if (surf[i].page && surf[i].id == id && surf[i].conn == conn) {
+        volatile LONG *seed = (volatile LONG *)(surf[i].page + 0xc);
+        uint32_t now = (uint32_t)(index == 3 && !(options & 1) ? InterlockedIncrement(seed) : *seed);   // 1: kIOSurfaceLockReadOnly
+        if (out) *(uint32_t *)out = now;
+        hit = 1;
+    }
+    ReleaseSRWLockShared(&surf_lock);
+    return hit;
+}
+static void surf_keep(uint32_t conn, uint32_t id, HANDLE h) {      // h 0: forget it
+    int i = (int)((id ^ id >> 8) % 256);
+    uint8_t *page = h ? MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, 0x1000) : NULL, *old = NULL;
+    if (h) CloseHandle(h);
+    AcquireSRWLockExclusive(&surf_lock);
+    if (page || (surf[i].id == id && surf[i].conn == conn)) { old = surf[i].page; surf[i].conn = conn; surf[i].id = id; surf[i].page = page; }
+    ReleaseSRWLockExclusive(&surf_lock);
+    if (old) UnmapViewOfFile(old);
+}
+
+// IOKit methods without an effect (XW_NDR_NOEFFECT): their answer, kept, so that asking again doesn't leave the process
+static struct { uint32_t port, sel, option, rcv, len, n; uint8_t reply[256]; } quiet[8];
+static SRWLOCK quiet_lock = SRWLOCK_INIT;
+static int quiet_answer(uint8_t *msg, uint32_t option, uint32_t rcv_size, uint32_t rcv_name) {
+    const mach_msg_header_t *h = (void *)msg;
+    uint32_t local = h->msgh_local_port; int hit = 0;
+    if (local != rcv_name) return 0;
+    AcquireSRWLockShared(&quiet_lock);
+    for (int i = 0; i < 8 && !hit; i++)
+        if (quiet[i].port && quiet[i].port == h->msgh_remote_port && quiet[i].sel == *(const uint32_t *)(msg + 32) && quiet[i].option == option && quiet[i].rcv == rcv_size) {
+            memcpy(msg, quiet[i].reply, quiet[i].len); ((mach_msg_header_t *)msg)->msgh_local_port = local; hit = 1;
+        }
+    ReleaseSRWLockShared(&quiet_lock);
+    return hit;
+}
+static void quiet_keep(uint32_t port, uint32_t sel, uint32_t option, uint32_t rcv, const uint8_t *reply, uint32_t len) {
+    static uint32_t next;
+    if (len > sizeof quiet[0].reply) return;
+    AcquireSRWLockExclusive(&quiet_lock);
+    int i = (int)(next++ % 8);
+    quiet[i].port = port; quiet[i].sel = sel; quiet[i].option = option; quiet[i].rcv = rcv; quiet[i].len = len; memcpy(quiet[i].reply, reply, len);
+    ReleaseSRWLockExclusive(&quiet_lock);
+}
+static void quiet_forget(uint32_t port) {             // the name's right goes: it may name something else next
+    for (int i = 0; i < 8; i++) if (quiet[i].port == port) { AcquireSRWLockExclusive(&quiet_lock); if (quiet[i].port == port) quiet[i].port = 0; ReleaseSRWLockExclusive(&quiet_lock); }
+}
+
 static int64_t client_mach_msg(swapblk *b, uint8_t *msg, uint32_t option, uint32_t send_size, uint32_t rcv_size,
                                uint32_t rcv_name, uint32_t timeout) {
+    uint32_t method = 0, conn = 0;                   // io_connect_method: its connection and selector
+    if ((option & 3) == 3 && send_size >= 36 && ((mach_msg_header_t *)msg)->msgh_id == 2865) {
+        if (quiet_answer(msg, option, rcv_size, rcv_name)) return 0;
+        conn = ((mach_msg_header_t *)msg)->msgh_remote_port; method = *(uint32_t *)(msg + 32);
+    }
     uint8_t *payload = NULL;
     uint32_t plen = 0;
     int complex_send = 0;
@@ -1016,6 +1206,9 @@ static int64_t client_mach_msg(swapblk *b, uint8_t *msg, uint32_t option, uint32
     // received: copy out, then map each OOL region and fill in its address
     if ((option & MACH_RCV_MSG) && kr == 0) {
         uint32_t msglen = (uint32_t)r.o[0];
+        if (conn && msglen >= 32 && ((mach_msg_header_t *)out)->msgh_id == 2965 && out[31] == XW_NDR_NOEFFECT) {
+            out[31] = 0; quiet_keep(conn, method, option, rcv_size, out, msglen);
+        }
         memcpy(msg, out, msglen);
         mach_msg_header_t *h = (void *)msg;
         if (msgdump_on()) msg_dump("received", msg, msglen);
@@ -1087,13 +1280,16 @@ swapblk *thread_attach(uint32_t thread_port) {
     TlsSetValue(tls_idx, b);
     sig_thread_attach(b);
 
+    if (!thread_port) tmark("  connecting");
     b->pipe = connect_server();
+    if (!thread_port) tmark("  pipe open");
     // pid: set before the first thread after execve; uid (XNUWIN_UID, launchd-lite's daemons: 0) for audit tokens
     char uv[16];
     uint64_t uid = GetEnvironmentVariableA("XNUWIN_UID", uv, sizeof uv) ? (uint64_t)atoi(uv) : 501;
     uint64_t a[3] = { thread_port, (uint64_t)(uint32_t)xnuwin_pid, 1ull << 32 | uid };
     xw_resp r;
     if (rpc(b, OP_HELLO, a, 3, NULL, 0, &r, NULL, NULL)) DIE("xnuwin-server refused this thread\n");
+    if (!thread_port) tmark("  hello");
     // its audit session: one it inherited from a parent started from Windows (XNUWIN_AUDIT "auid:asid") goes to
     // xnuwin-server; otherwise the one xnuwin-server set up (its parent's, or launchd's PSPA_AU_SESSION)
     // A program started from Windows as a user (not root) joins that user's login, when there is one: its audit
@@ -1534,9 +1730,9 @@ static int64_t mach_trap(swapblk *b, uint32_t n, int64_t a1, int64_t a2, int64_t
         if (!kr) *(uint32_t *)a3 = (uint32_t)o;
         return kr;
     case 18:                           // _kernelrpc_mach_port_deallocate_trap(task, name)
-        return rpc_simple(b, OP_PORT_DEALLOCATE, a2, 0, 0, NULL);
+        quiet_forget((uint32_t)a2); return rpc_simple(b, OP_PORT_DEALLOCATE, a2, 0, 0, NULL);
     case 19:                           // _kernelrpc_mach_port_mod_refs_trap(task, name, right, delta)
-        return rpc_simple(b, OP_PORT_MOD_REFS, a2, a3, a4, NULL);
+        quiet_forget((uint32_t)a2); return rpc_simple(b, OP_PORT_MOD_REFS, a2, a3, a4, NULL);
     case 21:                           // _kernelrpc_mach_port_insert_right_trap(task, name, poly, polyPoly)
         return rpc_simple(b, OP_PORT_INSERT_RIGHT, a2, a3, a4, NULL);
     case 44: case 45:                  // task_name_for_pid / task_for_pid(target_task, pid, *task)
@@ -1629,7 +1825,15 @@ static int64_t mach_trap(swapblk *b, uint32_t n, int64_t a1, int64_t a2, int64_t
         uint64_t a[6] = { (uint64_t)a1, (uint64_t)a2, (uint64_t)a3, (uint64_t)a4, (uint64_t)a5, (uint64_t)a6 };
         uint64_t more[2] = { sargs ? sargs[0] : 0, sargs ? sargs[1] : 0 };
         xw_resp r;
-        return rpc(b, OP_IOCONNECT_TRAP, a, 6, more, sizeof more, &r, NULL, NULL);
+        int lock = a[1] == 2 || a[1] == 3;
+        if (lock && surf_trap((uint32_t)a[0], (uint32_t)a[1], (uint32_t)a[2], a[3], a[4])) return 0;
+        if (a[1] == 5) surf_keep((uint32_t)a[0], (uint32_t)a[2], NULL);                      // released: its number may come again
+        uint32_t id = (uint32_t)a[2], conn = (uint32_t)a[0];
+        if (lock) a[1] |= 0x80000000u;
+        int64_t kr = rpc(b, OP_IOCONNECT_TRAP, a, 6, more, sizeof more, &r, NULL, NULL);
+        if (lock && r.o[1] && a[4]) *(uint32_t *)a[4] = (uint32_t)r.o[1];
+        if (lock && r.o[0]) surf_keep(conn, id, (HANDLE)(uintptr_t)r.o[0]);
+        return kr;
     }
     case 26:                           // mach_reply_port
     case 50:                           // thread_get_special_reply_port: an ordinary reply port will do

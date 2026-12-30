@@ -2,6 +2,9 @@
 // talks to it (the selectors, the limits and the creation reply were read from its code with tools/dev/disasm.ps1).
 // A surface's memory is a pagefile section of xnuwin-server's, mapped into each task that creates or looks it up
 // (MapViewOfFileNuma2), so every process sees the same pixels, as with the kext.
+// One made around memory its task already has (IOSurfaceAddress: Core Image does so with pictures it is given, and got an empty
+// one: every such picture was blank) is that memory in the task itself. Windows cannot share it afterwards, so other tasks have
+// the section, brought up to date whenever one of them or the task locks it, and what they write goes back at their unlock.
 //
 // The creation reply (also lookups'): a 0x88-byte header and plane records of 0x98 bytes (the framework copies the
 // header and at least one plane record into its client object, at +0x70):
@@ -10,17 +13,34 @@
 //   +0x18 u32 surface id      +0x20 u64 allocation size   +0x28 u64 width   +0x30 u64 height
 //   +0x38 u64 bytes per row   +0x40 u64 offset of the pixels in the mapping   +0x48 u32 pixel format
 //   +0x58 u32 plane count     +0x60 u16 bytes per element   +0x62 u8, +0x63 u8 element width, height
-//   +0x64 u32 cache mode      +0x80 u64 protection options
+//   +0x64 u32 cache mode      +0x6c u8 subsampling   +0x80 u64 protection options
+// A plane record (planar pixel buffers: video, HEIC pictures; read from the framework's ...OfPlane functions):
+//   +0x00 u64 width, +0x08 u64 height   +0x18 u64 offset of its pixels from the mapping's start   +0x20 u64 bytes per row
+//   +0x28 u64 size   +0x30 u16 bytes per element, +0x32 u8, +0x33 u8 element width, height   +0x34 u8 component count
+//   +0x35 u8 address format   +0x38 +0x3c +0x40 +0x44 +0x48 u8[4] the components' bit depths, bit offsets, names, types, ranges
 #define IOS_REPLY_SIZE 0xC68
 
+#define IOS_PLANES 4
+typedef struct iosplane {
+    uint64_t width, height, offset, bpr, size, bpe, ew, eh;
+    uint8_t ncomp, comp[5][4];         // the components' bit depths, bit offsets, names, types, ranges
+} iosplane;
+typedef struct iosuse {                // what one task holds of a surface
+    task *t;
+    int refs, use[2];                  // creations and lookups; whether it uses it, per category (0 the usual one)
+} iosuse;
 typedef struct iosurf {
     uint32_t id;
     int refs;                          // creations and lookups, less releases
-    HANDLE sec, page;                  // the memory; the shared page (the seed)
+    HANDLE sec, page;                  // the memory; the shared page: +0xc u32 the seed (it changes when the pixels were
+    uint8_t *shared;                   //   written), +0x18 u32[2] how many tasks use it; and its view here
+    iosuse *uses; int nuses, cuses;
     uint64_t alloc, width, height, bpr, bpe, ew, eh;
-    uint32_t format, cache;
+    uint32_t format, cache, subsampling;
+    int nplanes; iosplane planes[IOS_PLANES];
     ioval *values;                     // IOSurfaceSetValue's
     port *port;                        // IOSurfaceCreateMachPort's
+    task *wrapper; uint64_t wrap, wraplen; int shown;   // made around this task's memory at wrap; shown: another task has it too
     struct iosurf *next;
 } iosurf;
 static iosurf *ios_list;
@@ -69,7 +89,9 @@ static ioval *ossb_parse(const uint8_t *p, uint32_t n) {
         default: return top;
         }
         if (!v) return top;
-        if (nobjs < 512) objs[nobjs++] = v;
+        // a reference takes no number of its own (OSUnserializeBinary: only new objects are listed). Counted, every later
+        // reference meant the wrong object: a planar surface's second plane had its values under the wrong names.
+        if (type != OSB_OBJECT && nobjs < 512) objs[nobjs++] = v;
         if (!top) top = v;
         if (parent && parent->t == IV_DICT) {
             if (!havekey) {                        // a key (symbol or string)
@@ -78,13 +100,15 @@ static ioval *ossb_parse(const uint8_t *p, uint32_t n) {
             } else { iv_add(parent, key, v); havekey = 0; }              // the parent owns it (a collection fills later)
         } else if (parent) iv_add(parent, NULL, v);
         if (collect) {
-            if (sp == 64) return top;
-            stack[sp++] = parent; parent = v; havekey = 0;
-            end = 0;                                // a collection's own end flag means its last element
+            // a collection's own end flag: it is its parent's last element, so its end is the parent's too (as the
+            // kernel, the parent isn't kept to come back to)
+            if (!end) { if (sp == 64) return top; stack[sp++] = parent; }
+            parent = v; havekey = 0;
+            end = 0;
         }
         if (end) {
-            if (!sp) break;
-            parent = stack[--sp]; havekey = 0;
+            parent = sp ? stack[--sp] : NULL; havekey = 0;
+            if (!parent) break;                     // the outermost one ended
         }
     }
     return top;
@@ -102,7 +126,78 @@ static uint64_t ios_num(ioval *d, const char *k, uint64_t dflt) {
 // ---- surfaces --------------------------------------------------------------------------------------------
 static iosurf *ios_find(uint32_t id) { for (iosurf *s = ios_list; s; s = s->next) if (s->id == id) return s; return NULL; }
 
+// What task t holds of s (made when it holds nothing yet)
+static iosuse *ios_use(iosurf *s, task *t) {
+    for (int i = 0; i < s->nuses; i++) if (s->uses[i].t == t) return &s->uses[i];
+    for (int i = 0; i < s->nuses; i++) if (!s->uses[i].t) { s->uses[i] = (iosuse){ t, 0, { 0, 0 } }; return &s->uses[i]; }
+    if (s->nuses == s->cuses) {
+        iosuse *n = realloc(s->uses, sizeof *n * (size_t)(s->cuses + 4));
+        if (!n) return NULL;
+        s->uses = n; s->cuses += 4;
+    }
+    s->uses[s->nuses] = (iosuse){ t, 0, { 0, 0 } };
+    return &s->uses[s->nuses++];
+}
+// IOSurface{Increment,Decrement}UseCount: the framework counts within a process and says when its count leaves 0 or is 0
+// again. IOSurfaceIsInUse reads the sum: a pool of picture buffers (CVPixelBufferPool) hands one out again only when no
+// process uses it. (Not counted, the video decoder wrote the next tiles of a HEIC picture over ones not read yet.)
+static void ios_count(iosurf *s, task *t, uint32_t cat, int d) {
+    if (cat > 1 || !s->shared) return;
+    iosuse *u = ios_use(s, t);
+    if (!u || (d < 0 && !u->use[cat])) return;
+    u->use[cat] += d;
+    InterlockedAdd((volatile LONG *)(s->shared + 0x18 + 4 * cat), d);
+}
+
 static uint64_t ios_made, ios_freed;   // bytes (statistics)
+// The planes the client asked for (IOSurfacePlaneInfo: a dictionary each); returns the bytes they need
+static uint64_t ios_planes(iosurf *s, ioval *props) {
+    static const char *comps[5] = { "IOSurfacePlaneComponentBitDepths", "IOSurfacePlaneComponentBitOffsets", "IOSurfacePlaneComponentNames",
+                                    "IOSurfacePlaneComponentTypes", "IOSurfacePlaneComponentRanges" };
+    ioval *a = props ? iv_get(props, "IOSurfacePlaneInfo") : NULL;
+    uint64_t end = 0;
+    if (!a || a->t != IV_ARRAY) return 0;
+    for (int i = 0; i < a->cnt && i < IOS_PLANES; i++) {
+        ioval *d = a->v[i];
+        iosplane *p = &s->planes[s->nplanes++];
+        p->width = ios_num(d, "IOSurfacePlaneWidth", s->width);
+        p->height = ios_num(d, "IOSurfacePlaneHeight", s->height);
+        p->bpe = ios_num(d, "IOSurfacePlaneBytesPerElement", 1);
+        p->ew = ios_num(d, "IOSurfacePlaneElementWidth", 1); if (!p->ew) p->ew = 1;
+        p->eh = ios_num(d, "IOSurfacePlaneElementHeight", 1); if (!p->eh) p->eh = 1;
+        uint64_t row = (p->width + p->ew - 1) / p->ew * p->bpe;
+        p->bpr = ios_num(d, "IOSurfacePlaneBytesPerRow", (row + 63) & ~63ull);
+        if (p->bpr < row) p->bpr = (row + 63) & ~63ull;
+        uint64_t need = p->bpr * ((p->height + p->eh - 1) / p->eh);
+        p->offset = ios_num(d, "IOSurfacePlaneOffset", (end + 63) & ~63ull);
+        p->size = ios_num(d, "IOSurfacePlaneSize", need);
+        if (p->size < need) p->size = need;
+        if (p->offset + p->size > end) end = p->offset + p->size;
+        for (int k = 0; k < 5; k++) {
+            ioval *c = d && d->t == IV_DICT ? iv_get(d, comps[k]) : NULL;
+            if (!c || c->t != IV_ARRAY) continue;
+            if (c->cnt > p->ncomp) p->ncomp = (uint8_t)(c->cnt < 4 ? c->cnt : 4);
+            for (int j = 0; j < c->cnt && j < 4; j++) p->comp[k][j] = (uint8_t)c->v[j]->n;
+        }
+    }
+    return end;
+}
+// debugging: a property list's text on the log's line (numbers, and dictionaries inside)
+static void ios_show(ioval *v, char *o, size_t n) {
+    size_t l = strlen(o);
+    if (!v || l + 40 > n) return;
+    if (v->t == IV_NUM || v->t == IV_BOOL) snprintf(o + l, n - l, "%llu", (unsigned long long)v->n);
+    else if (v->t == IV_STR) snprintf(o + l, n - l, "'%.60s'", v->s ? v->s : "");
+    else if (v->t == IV_DICT || v->t == IV_ARRAY) {
+        snprintf(o + l, n - l, "{");
+        for (int i = 0; i < v->cnt; i++) {
+            l = strlen(o); if (l + 90 > n) break;
+            snprintf(o + l, n - l, "%s%.60s%s", i ? ", " : "", v->t == IV_DICT ? v->keys[i] : "", v->t == IV_DICT ? "=" : "");
+            ios_show(v->v[i], o, n);
+        }
+        l = strlen(o); snprintf(o + l, n - l, "}");
+    }
+}
 static iosurf *ios_create(ioval *props) {
     iosurf *s = calloc(1, sizeof *s);
     s->width = ios_num(props, "IOSurfaceWidth", 1);
@@ -121,6 +216,12 @@ static iosurf *ios_create(ioval *props) {
     uint64_t need = s->bpr * ((s->height + s->eh - 1) / s->eh);
     s->alloc = ios_num(props, "IOSurfaceAllocSize", 0);
     if (s->alloc < need) s->alloc = need;
+    s->subsampling = (uint32_t)ios_num(props, "IOSurfaceSubsampling", 0);
+    uint64_t planes = ios_planes(s, props);
+    if (s->alloc < planes) s->alloc = planes;
+    static int shown;
+    if (s->nplanes && shown < 3) { shown++; char t[4096] = ""; ios_show(props, t, sizeof t); LOG("iokit: a planar IOSurface: %s\n", t); }
+    s->wrap = ios_num(props, "IOSurfaceAddress", 0); s->wraplen = s->alloc;
     s->alloc = (s->alloc + 0xFFFF) & ~0xFFFFull;    // whole 64 KB: views of it are
     if (!s->alloc) s->alloc = 0x10000;
     ios_made += s->alloc;                          // a line at every 256 MB made: made, and still not released
@@ -133,6 +234,7 @@ static iosurf *ios_create(ioval *props) {
         if (s->page) CloseHandle(s->page);
         free(s); return NULL;
     }
+    s->shared = MapViewOfFile(s->page, FILE_MAP_ALL_ACCESS, 0, 0, 0x10000);
     s->values = iv_new(IV_DICT);
     s->id = ios_next_id++;
     s->refs = 0;
@@ -154,10 +256,32 @@ static uint64_t ios_map(task *t, HANDLE sec, uint64_t size) {
     return (uint64_t)(uintptr_t)v;
 }
 
+// A wrapped surface's pixels between its task's memory and the section (back: from the section into the task). Pages the task has
+// not touched yet are not there in Windows: they are zero
+static void ios_wrap_copy(iosurf *s, int back) {
+    if (!s->wrap || !s->shown || !s->wrapper || !s->wrapper->proc) return;
+    if (WaitForSingleObject(s->wrapper->proc, 0) == WAIT_OBJECT_0) return;     // it ended: its memory reads as nothing, not as zeros
+    uint8_t *v = MapViewOfFile(s->sec, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+    if (!v) return;
+    for (uint64_t at = 0, n; at < s->wraplen; at += n) {
+        void *m = (void *)(uintptr_t)(s->wrap + at); SIZE_T did = 0;
+        n = s->wraplen - at < 0x100000 ? s->wraplen - at : 0x100000;
+        if (back ? WriteProcessMemory(s->wrapper->proc, m, v + at, (SIZE_T)n, &did) : ReadProcessMemory(s->wrapper->proc, m, v + at, (SIZE_T)n, &did)) continue;
+        for (uint64_t k = 0, w; k < n; k += w) {              // page by page
+            w = 0x1000 - ((s->wrap + at + k) & 0xFFF); if (w > n - k) w = n - k;
+            if (back) WriteProcessMemory(s->wrapper->proc, (uint8_t *)m + k, v + at + k, (SIZE_T)w, &did);
+            else if (!ReadProcessMemory(s->wrapper->proc, (uint8_t *)m + k, v + at + k, (SIZE_T)w, &did)) memset(v + at + k, 0, (size_t)w);
+        }
+    }
+    UnmapViewOfFile(v);
+}
+
 // The creation/lookup reply for task t (mapping the surface there)
 static int32_t ios_reply(task *t, iosurf *s, iocall *c) {
     if (c->maxiout < 0x120) return kIOReturnBadArgument;
-    uint64_t base = ios_map(t, s->sec, s->alloc), page = ios_map(t, s->page, 0x10000);
+    int own = s->wrap && s->wrapper == t;
+    if (s->wrap && !own) { s->shown = 1; ios_wrap_copy(s, 0); }
+    uint64_t base = own ? s->wrap : ios_map(t, s->sec, s->alloc), page = ios_map(t, s->page, 0x10000);
     if (!base || !page) return kIOReturnNoMemory;
     uint32_t n = c->maxiout < IOS_REPLY_SIZE ? c->maxiout : IOS_REPLY_SIZE;
     uint8_t *r = c->iout;
@@ -178,8 +302,21 @@ static int32_t ios_reply(task *t, iosurf *s, iocall *c) {
     uint16_t bpe = (uint16_t)s->bpe; memcpy(r + 0x60, &bpe, 2);
     r[0x62] = (uint8_t)s->ew; r[0x63] = (uint8_t)s->eh;
     memcpy(r + 0x64, &s->cache, 4);
+    r[0x6c] = (uint8_t)s->subsampling;
+    uint32_t np = 0;
+    for (; np < (uint32_t)s->nplanes && 0x88 + 0x98 * (np + 1) <= n; np++) {
+        const iosplane *q = &s->planes[np]; uint8_t *o = r + 0x88 + 0x98 * np;
+        memcpy(o + 0x00, &q->width, 8); memcpy(o + 0x08, &q->height, 8);
+        memcpy(o + 0x18, &q->offset, 8); memcpy(o + 0x20, &q->bpr, 8); memcpy(o + 0x28, &q->size, 8);
+        uint16_t b2 = (uint16_t)q->bpe; memcpy(o + 0x30, &b2, 2);
+        o[0x32] = (uint8_t)q->ew; o[0x33] = (uint8_t)q->eh; o[0x34] = q->ncomp;
+        for (int k = 0; k < 5; k++) memcpy(o + 0x38 + 4 * k, q->comp[k], 4);
+    }
+    memcpy(r + 0x58, &np, 4);
     c->niout = n;
     s->refs++;
+    iosuse *u = ios_use(s, t);
+    if (u) u->refs++;
     return 0;
 }
 
@@ -190,9 +327,35 @@ static void ios_release(iosurf *s) {
     VLOG("iokit: IOSurface %u released\n", s->id);
     ios_freed += s->alloc;
     CloseHandle(s->sec); CloseHandle(s->page);
+    if (s->shared) UnmapViewOfFile(s->shared);
+    free(s->uses);
     if (s->port) s->port->io = NULL;
     iv_free(s->values);
     free(s);
+}
+
+// A task ended: what it held of every surface goes (its uses; the surfaces only it had)
+static void ios_task_gone(task *t) {
+    for (iosurf *s = ios_list, *next; s; s = next) {
+        next = s->next;
+        if (s->wrapper == t) s->wrapper = NULL;               // its memory is gone: others keep the pixels of the last lock
+        for (int i = 0; i < s->nuses; i++) {
+            iosuse *u = &s->uses[i];
+            if (u->t != t) continue;
+            for (int k = 0; k < 2; k++) if (u->use[k] && s->shared) InterlockedAdd((volatile LONG *)(s->shared + 0x18 + 4 * k), -u->use[k]);
+            int n = u->refs;
+            u->t = NULL; u->refs = u->use[0] = u->use[1] = 0;
+            if (n > 0) { s->refs -= n - 1; ios_release(s); }
+            break;
+        }
+    }
+}
+// Nobody holds a send right to a surface's port any more: the port's hold on the surface goes
+void ios_port_unused(port *p) {
+    iosurf *s = p->io;
+    if (!s) return;
+    p->io = NULL; s->port = NULL;
+    ios_release(s);
 }
 
 // IOSurfaceRootUserClient: the selectors IOSurface.framework calls (0 create, 4 lookup, 0xd limits, 9/0xa/0xb values,
@@ -205,6 +368,7 @@ static int32_t ios_method(ioconn *cn, iocall *c) {
         iosurf *s = ios_create(props);
         if (props) iv_free(props);
         if (!s) return kIOReturnNoMemory;
+        if (s->wrap) s->wrapper = cn->owner;
         int32_t kr = ios_reply(cn->owner, s, c);
         if (kr) { s->refs = 1; ios_release(s); }
         return kr;
@@ -242,11 +406,13 @@ static int32_t ios_method(ioconn *cn, iocall *c) {
     case 0x23: {                                                        // create a Mach port for surface id -> its name
         iosurf *s = c->nsin ? ios_find((uint32_t)in[0]) : NULL;
         if (!s) return kIOReturnNotFound;
-        if (!s->port) { s->port = port_new(KO_IOSURFACE); s->port->io = s; }
+        if (!s->port) { s->port = port_new(KO_IOSURFACE); s->port->io = s; s->refs++; }   // the port holds it: sent on, then released here
         c->sout[0] = insert_right(cn->owner, (right){ s->port, PORT_SEND }); c->nsout = 1;
         return 0;
     }
     }
+    // 0x2D, IOSurfaceClientSetDetachModeCode: for a GPU's memory. WindowServer sends it for each layer of each update it draws, 750 for a picture of a playing video
+    if (c->sel == 0x2D && !c->maxsout && !c->maxiout) { c->noeffect = 1; return 0; }
     VLOG("iokit: IOSurfaceRootUserClient selector 0x%x (%u scalars, %u bytes in, %u scalars and %u bytes out wanted): zeros\n",
          c->sel, c->nsin, c->niin, c->maxsout, c->maxiout);
     c->nsout = c->maxsout < 16 ? c->maxsout : 16;
@@ -256,15 +422,32 @@ static int32_t ios_method(ioconn *cn, iocall *c) {
     return 0;
 }
 
-// Its traps: 2 lock, 3 unlock (nothing to do: the memory is always there), 5 release(id); the rest succeed
+// Its traps: 0 and 1 use count up and down (id, category); 2 lock, 3 unlock (id, options, &seed: the memory is always
+// there, only the seed changes, when a lock for writing ends); 5 release(id); the rest succeed
+static int ios_page_want; static uint64_t ios_page_out, ios_seed_out;    // OP_IOCONNECT_TRAP: the caller would like the shared page of the surface it locks, to do that itself
 static int32_t ios_trap(ioconn *cn, uint32_t index, const uint64_t *a) {
-    (void)cn;
-    if (index == 5) {
+    if (index <= 3 || index == 5) {
         iosurf *s = ios_find((uint32_t)a[0]);
-        if (s) ios_release(s);
+        if (!s) return index == 5 ? 0 : kIOReturnNotFound;
+        if (s->wrap && index <= 3 && index != 1) {               // brought up to date, or written back
+            int own = s->wrapper == cn->owner;
+            if (index == 3 && !own && !(a[1] & 1)) ios_wrap_copy(s, 1); else if (index != 3 ? !own : own && !(a[1] & 1)) ios_wrap_copy(s, 0);
+        }
+        if (index <= 1) ios_count(s, cn->owner, (uint32_t)a[1], index ? -1 : 1);
+        else if (index == 5) {
+            iosuse *u = ios_use(s, cn->owner);
+            if (u && u->refs > 0) u->refs--;
+            ios_release(s);
+        } else if (s->shared) {
+            volatile LONG *seed = (volatile LONG *)(s->shared + 0xc);
+            uint32_t now = (uint32_t)(index == 3 && !(a[1] & 1) ? InterlockedIncrement(seed) : *seed);   // 1: kIOSurfaceLockReadOnly
+            ios_seed_out = 1ull << 32 | now;                        // the loader stores it at a[2]
+            HANDLE h = NULL;
+            if (ios_page_want && !s->wrap && cn->owner->proc && DuplicateHandle(GetCurrentProcess(), s->page, cn->owner->proc, &h, 0, FALSE, DUPLICATE_SAME_ACCESS)) ios_page_out = (uint64_t)(uintptr_t)h;
+        }
         return 0;
     }
-    if (index != 2 && index != 3) VLOG("iokit: IOSurfaceRootUserClient trap %u (0x%llx, 0x%llx, 0x%llx): accepted\n", index,
+    VLOG("iokit: IOSurfaceRootUserClient trap %u (0x%llx, 0x%llx, 0x%llx): accepted\n", index,
                                        (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2]);
     return 0;
 }

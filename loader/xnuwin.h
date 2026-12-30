@@ -227,6 +227,7 @@ int bsd_fview_writable(uint64_t addr, uint64_t len);
 void xnuwin_backtrace(uint64_t pc, uint64_t fp);
 void xnuwin_at_exit(void);             // runs on every exit path (reports, flushing)
 // where start-up time goes (-v prints it at exit): QueryPerformanceCounter ticks
+void tmark(const char *what);                // XNUWIN_TIMES=1: "[t] microseconds pid what" on stderr
 static inline uint64_t prof_now(void) { LARGE_INTEGER q; QueryPerformanceCounter(&q); return (uint64_t)q.QuadPart; }
 extern uint64_t prof_start, prof_mmap, prof_patch, prof_fork_copy, prof_mmap_bytes;
 extern int prof_maps;

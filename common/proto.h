@@ -7,6 +7,9 @@
 
 #define XNUWIN_PIPE_FMT "\\\\.\\pipe\\xnuwin-session-%lu"   // %lu = Windows session id
 
+// io_connect_method's reply, in its NDR record's reserved last byte: this method (of this connection) has no effect and always
+// this answer, so the caller's loader may give it itself (kern.c, quiet_*). The loader clears the byte.
+#define XW_NDR_NOEFFECT 0x51
 enum {
     OP_HELLO = 1,          // a[0] = thread port name made by OP_THREAD_PORT_NEW, or 0; a[1] macOS pid;
                            //   a[2] = 1 << 32 | uid (the process's identity, for audit tokens)
@@ -53,7 +56,7 @@ enum {
     OP_IOCONNECT_MAP,      // IOKit: a[0] name of a user client connection, a[1] memory type -> o[0] the memory's section,
                            //   as a handle in the caller (the caller closes it), o[1] size, o[2] offset in the section
                            //   (64 KB aligned: the framebuffer's VRAM starts after the display header)
-    OP_IOCONNECT_TRAP,     // iokit_user_client_trap: a[0] connection name, a[1] trap index, a[2..5] p1..p4; payload p5, p6
+    OP_IOCONNECT_TRAP,     // iokit_user_client_trap: a[0] connection name, a[1] trap index (| 1 << 31: with an IOSurface's lock, o[0] a handle of its shared page, o[1] 1 << 32 | its seed), a[2..5] p1..p4; payload p5, p6
                            //   (u64 each) -> ret: the kern_return_t
     OP_PORT_REQUEST_NOTIFY,// mach_port_request_notification: a[0] name, a[1] msgid (MACH_NOTIFY_PORT_DESTROYED 0x45,
                            //   MACH_NOTIFY_DEAD_NAME 0x48), a[2] sync, a[3] notify name, a[4] its disposition

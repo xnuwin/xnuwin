@@ -2181,6 +2181,7 @@ static int do_execve(const char *path, char *const *argv, char *const *envp) {
     }
     fflush(stdout); fflush(stderr);
     sig_exec_handoff();
+    tmark("exec: starting the new image");
     BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
     ReleaseSRWLockExclusive(&spawn_lock);
     free(cmd);
