@@ -19,10 +19,12 @@
 //     NOTE_WL_SYNC_WAIT blocks the caller until a NOTE_WL_SYNC_WAKE (dispatch_sync).
 //   - filters: EVFILT_USER, EVFILT_TIMER, EVFILT_MACHPORT (a watcher thread per port),
 //     EVFILT_READ / EVFILT_WRITE on fds and EVFILT_SOCK (a poller thread, every 10 ms: dispatch sources on sockets),
-//     EVFILT_WORKLOOP; memory pressure is accepted and never fires.
+//     EVFILT_VNODE on files and folders (vnwatch.c: dispatch sources on files), EVFILT_WORKLOOP; memory pressure and
+//     signals are accepted and never fire.
 
 #include "xnuwin.h"
 #include "mem.h"
+#include "bsd.h"
 #include "../common/proto.h"
 
 #define D_ENOENT 2
@@ -51,6 +53,10 @@
 #define WQ_FLAG_THREAD_WORKLOOP       0x00400000
 
 #define PP_OVERCOMMIT     0x80000000u    // pthread_priority_t flags
+// The cooperative pool: Swift's async tasks. Its threads must be told they are of it: a plain one drains the plain
+// global queue, and the task stays where it is (WallpaperAgent stopped at a different await at each start)
+#define PP_COOPERATIVE    0x08000000u
+#define WQ_FLAG_THREAD_COOPERATIVE 0x01000000u
 #define PP_EVENT_MANAGER  0x02000000u
 #define PP_QOS_MASK       0x003fff00u
 #define THREAD_QOS_LEGACY 4
@@ -72,10 +78,12 @@
 #define EVFILT_WRITE    (-2)
 #define EVFILT_SOCK     (-13)
 #define SOCK_LEVEL_NOTES 0x18c6u          // EVFILT_SOCK_LEVEL_TRIGGER_MASK: READ/WRITECLOSED, SUSPEND, RESUME, (DIS)CONNECTED
+#define EVFILT_VNODE    (-4)
 #define EVFILT_TIMER    (-7)
 #define EVFILT_MACHPORT (-8)
 #define EVFILT_USER     (-10)
 #define EVFILT_PROC     (-5)
+#define EVFILT_SIGNAL   (-6)
 #define NOTE_EXIT       0x80000000u
 #define NOTE_EXEC       0x20000000u
 #define NOTE_EXITSTATUS 0x04000000u
@@ -142,7 +150,7 @@ typedef struct knote {
     kev_qos kev;                         // as registered
     int disabled, active;                // active: fired, not delivered yet (a thread request: until deleted)
     uint32_t ufflags;                    // EVFILT_USER's fflags
-    int64_t count;                       // EVFILT_TIMER: expirations not yet delivered
+    int64_t count;                       // EVFILT_TIMER, EVFILT_SIGNAL: expirations, signals not yet delivered
     uint64_t deadline, period;           // EVFILT_TIMER, mach time (ns); deadline 0: not armed
     int watching, waiters, deleted;      // a port watcher / sync waiters hold it; off the queue (the last holder frees it)
     HANDLE pw_thread; int pw_busy;       // EVFILT_PROC: its watcher thread, and whether it waits on xnuwin-server now
@@ -156,7 +164,8 @@ typedef struct knote {
     int defer_del;                       // KN_DEFERDELETE: a delivered oneshot EV_DISPATCH2 knote, or a delete answered
                                          // EINPROGRESS: kept until deleted with EV_ENABLE, or re-enabled (then del_ev)
     int del_ev;                          // deliver one last event with EV_DELETE (the deferred delete's end), then free
-    int64_t fdata, flast; int feof, farmed;   // EVFILT_READ/WRITE/SOCK: what fired; EV_CLEAR: last delivered, not ready since
+    int64_t fdata, flast; LONG fmoves; int feof, farmed;   // EVFILT_READ/WRITE/SOCK: what fired; EV_CLEAR: last delivered, not ready since
+    struct vnw *vw; uint32_t vnotes;     // EVFILT_VNODE: its watch (NULL: nothing can happen to it), what happened of what was asked
     uint32_t sdelivered;                 // EVFILT_SOCK: level-triggered notes delivered once already (XNU's kn_hook32)
 } knote;
 #define EV_DISPATCH2 (EV_DISPATCH | EV_UDATA_SPECIFIC)
@@ -181,7 +190,7 @@ void swap_track_mac(swapblk *b);
 static SRWLOCK lock = SRWLOCK_INIT;
 static CONDITION_VARIABLE idle_cv = CONDITION_VARIABLE_INIT, timer_cv = CONDITION_VARIABLE_INIT,
                           watch_cv = CONDITION_VARIABLE_INIT, sync_cv = CONDITION_VARIABLE_INIT;
-static int req[7], req_oc[7];            // requested threads per thread QoS (1..6): plain, overcommit
+static int req[7], req_oc[7], req_co[7]; // requested threads per thread QoS (1..6): plain, overcommit, cooperative
 static int mgr_req, mgr_out, kev_out;    // event manager requested / running; a kevent thread running
 static int nthreads, idle, starting;
 static knote *knotes;                    // all of them: the workq kqueue's and every workloop's
@@ -189,7 +198,7 @@ static wloop *wloops;
 static int timer_thread;
 
 enum { W_NONE, W_WORKER, W_KEVENT, W_MANAGER, W_WORKLOOP };
-typedef struct { int kind, qos, overcommit; wloop *wl; } unit;
+typedef struct { int kind, qos, overcommit; wloop *wl; int cooperative; } unit;
 
 static int pp_qos(uint64_t pp) {
     uint32_t bits = (uint32_t)(pp & PP_QOS_MASK) >> 8;
@@ -225,7 +234,7 @@ static int pending(wloop *wl, int mgr, int *qos) {
     return any;
 }
 static unit pick(int take) {
-    unit u = { W_NONE, 0, 0, NULL };
+    unit u = { W_NONE, 0, 0, NULL, 0 };
     int q;
     if (!mgr_out && (mgr_req || pending(NULL, 1, NULL))) {
         u.kind = W_MANAGER; u.qos = 6;
@@ -244,9 +253,9 @@ static unit pick(int take) {
             return u;
         }
     for (q = 6; q >= 1; q--)
-        if (req_oc[q] || req[q]) {
-            u.kind = W_WORKER; u.qos = q; u.overcommit = req_oc[q] > 0;
-            if (take) { if (req_oc[q]) req_oc[q]--; else req[q]--; }
+        if (req_oc[q] || req_co[q] || req[q]) {
+            u.kind = W_WORKER; u.qos = q; u.overcommit = req_oc[q] > 0; u.cooperative = !u.overcommit && req_co[q] > 0;
+            if (take) { if (req_oc[q]) req_oc[q]--; else if (req_co[q]) req_co[q]--; else req[q]--; }
             return u;
         }
     return u;
@@ -254,7 +263,7 @@ static unit pick(int take) {
 static int pending_units(void) {
     int n = (!mgr_out && (mgr_req || pending(NULL, 1, NULL))) + (!kev_out && pending(NULL, 0, NULL));
     for (wloop *w = wloops; w; w = w->next) n += !w->serving && !w->owner && pending(w, 0, NULL);
-    for (int q = 1; q <= 6; q++) n += req[q] + req_oc[q];
+    for (int q = 1; q <= 6; q++) n += req[q] + req_oc[q] + req_co[q];
     return n;
 }
 
@@ -276,6 +285,27 @@ static void kick(void) {                 // lock held: wake idle threads, or sta
     }
 }
 
+// the workqueue's state, for the dump (signal.c): the counts, and each workloop that is served, owned or has work or waiters
+void wq_dump(void (*out)(const char *fmt, ...)) {
+    int locked = 0;
+    for (int k = 0; k < 50 && !(locked = TryAcquireSRWLockShared(&lock)); k++) Sleep(10);
+    out("  workqueue%s: %d threads (%d idle, %d starting), manager %d/%d, kevent %d, asked for", locked ? "" : " (lock busy)", nthreads, idle, starting, mgr_req, mgr_out, kev_out);
+    for (int q = 6; q >= 1; q--) if (req[q] || req_oc[q] || req_co[q]) out(" qos%d %d/%d/%d", q, req[q], req_oc[q], req_co[q]);
+    out("\n");
+    for (wloop *w = locked ? wloops : NULL; w; w = w->next) {
+        int n = 0, r = 0, wt = 0;
+        for (knote *k = knotes; k; k = k->next) if (k->wl == w) { n++; r += ready(k); wt += k->waiters; }
+        if (!w->serving && !w->owner && !r && !wt) continue;
+        SIZE_T got; uint64_t st = 0;
+        ReadProcessMemory(GetCurrentProcess(), (void *)(w->id + 0x38), &st, 8, &got);
+        out("  workloop 0x%llx: serving %d, owner 0x%x, dq_state 0x%llx, %d knotes, %d ready\n", (unsigned long long)w->id, w->serving, w->owner, (unsigned long long)st, n, r);
+        for (knote *k = knotes; k; k = k->next) if (k->wl == w)
+            out("    f %d id 0x%llx flags 0x%x ff 0x%x qos 0x%x%s%s waiters %d woken %d ext %llx %llx %llx\n", k->kev.filter, (unsigned long long)k->kev.ident, k->kev.flags,
+                k->kev.fflags, (unsigned)k->kev.qos, k->active ? " active" : "", k->disabled ? " disabled" : "", k->waiters, k->woken,
+                (unsigned long long)k->kev.ext[1], (unsigned long long)k->kev.ext[2], (unsigned long long)k->kev.ext[3]);
+    }
+    if (locked) ReleaseSRWLockShared(&lock);
+}
 static wloop *wl_find(uint64_t id, int create) {
     for (wloop *w = wloops; w; w = w->next) if (w->id == id) return w;
     if (!create) return NULL;
@@ -288,9 +318,13 @@ static wloop *wl_find(uint64_t id, int create) {
 // ---- delivering knotes (lock held) ------------------------------------------------------
 static void port_arm(knote *k);
 static void port_unarm(knote *k);
+struct vnw *vnw_add(int64_t fd, int *err);   // vnwatch.c
+void vnw_free(struct vnw *w);
+uint32_t vnw_take(struct vnw *w, int *closed);
 static void knote_free(knote *k) {      // off the queue; a process watcher or a sync waiter frees it last
     for (knote **p = &knotes; *p; p = &(*p)->next) if (*p == k) { *p = k->next; break; }
     k->active = 0; kn_upd(k);
+    vnw_free(k->vw); k->vw = NULL;
     if (k->kev.filter == EVFILT_MACHPORT) port_unarm(k);
     if (k->watching || k->waiters) {
         if (k->pw_busy && k->pw_thread) CancelSynchronousIo(k->pw_thread);   // its watcher: stop waiting now
@@ -354,7 +388,8 @@ static int collect(wloop *wl, int mgr, kev_qos *out, int max, swapblk *b, databu
         }
         switch (k->kev.filter) {
         case EVFILT_USER: e->fflags = k->ufflags; break;
-        case EVFILT_TIMER: e->data = k->count; k->count = 0; k->active = 0; kn_upd(k); break;
+        case EVFILT_VNODE: e->fflags = k->vnotes; break;
+        case EVFILT_TIMER: case EVFILT_SIGNAL: e->data = k->count; k->count = 0; k->active = 0; kn_upd(k); break;
         case EVFILT_READ: case EVFILT_WRITE:   // looked at again by the poller (level-triggered unless EV_CLEAR)
             e->data = k->fdata; if (k->feof) e->flags |= EV_EOF;
             k->active = 0; kn_upd(k);
@@ -393,7 +428,7 @@ static int collect(wloop *wl, int mgr, kev_qos *out, int max, swapblk *b, databu
         }
         if (k->kev.flags & EV_ONESHOT) { knote_free(k); continue; }
         if (k->kev.flags & EV_DISPATCH) k->disabled = 1;
-        if (k->kev.flags & EV_CLEAR) { k->active = 0; if (k->kev.filter == EVFILT_USER) k->ufflags = 0; }
+        if (k->kev.flags & EV_CLEAR) { k->active = 0; if (k->kev.filter == EVFILT_USER) k->ufflags = 0; k->vnotes = 0; }
         kn_upd(k);
         if (k->kev.filter == EVFILT_MACHPORT) port_arm(k);   // the next message (DISPATCH: on EV_ENABLE)
     }
@@ -499,10 +534,17 @@ static DWORD WINAPI proc_watch(LPVOID param) {
 // ready ones active. EV_CLEAR fires on a change: ready after not, or a new amount of data, or EOF.
 int bsd_fd_event(int64_t fd, int filter, int64_t *data, int *eof);
 int sock_ev(int64_t fd, uint32_t *notes, int64_t *data, int *eof);
+LONG fd_moves(int64_t fd, int filter);       // bsd.c: how often it was read, or found full
 static CONDITION_VARIABLE fd_cv = CONDITION_VARIABLE_INIT;
 static DWORD fd_owner;                   // the process whose poller runs (a fork child starts its own)
+static void nap_fd(nap *s, knote *k, int want) {
+    fdent *e = bsd_fd((int64_t)k->kev.ident);
+    if (e && e->kind == FD_SOCKET) nap_add(s, e, want);
+}
 static DWORD WINAPI fd_main(LPVOID unused) {
     (void)unused;
+    static nap np;
+    np.n = np.early = 0;
     AcquireSRWLockExclusive(&lock);
     for (;;) {
         int any = 0, fired = 0;
@@ -514,6 +556,7 @@ static DWORD WINAPI fd_main(LPVOID unused) {
             if (k->kev.filter == EVFILT_SOCK) {          // the asked-for notes that hold, each level one once
                 uint32_t notes;
                 if (sock_ev((int64_t)k->kev.ident, &notes, &data, &eof) < 0) continue;
+                if (!data) nap_fd(&np, k, 2);        // still connecting
                 uint32_t fire = notes & k->kev.fflags;
                 if (!(fire & ~(k->sdelivered & SOCK_LEVEL_NOTES)) && !(eof && !(k->sdelivered & 0x80000000u))) continue;
                 k->ufflags = fire; k->fdata = data; k->feof = eof;
@@ -521,14 +564,18 @@ static DWORD WINAPI fd_main(LPVOID unused) {
                 fired = 1;
                 continue;
             }
-            if (bsd_fd_event((int64_t)k->kev.ident, k->kev.filter, &data, &eof) <= 0) { k->farmed = 1; continue; }
-            if ((k->kev.flags & EV_CLEAR) && !k->farmed && data == k->flast && !eof) continue;
-            k->farmed = 0; k->flast = data; k->fdata = data; k->feof = eof;
+            LONG moves = fd_moves((int64_t)k->kev.ident, k->kev.filter);
+            if (bsd_fd_event((int64_t)k->kev.ident, k->kev.filter, &data, &eof) <= 0) { k->farmed = 1; nap_fd(&np, k, k->kev.filter == EVFILT_READ ? 1 : 2); continue; }
+            if ((k->kev.flags & EV_CLEAR) && !k->farmed && data == k->flast && moves == k->fmoves && !eof) continue;
+            k->farmed = 0; k->flast = data; k->fmoves = moves; k->fdata = data; k->feof = eof;
             k->active = 1; kn_upd(k);
             fired = 1;
         }
-        if (fired) kick();
-        SleepConditionVariableSRW(&fd_cv, &lock, any ? 10 : INFINITE, 0);
+        if (fired) { kick(); np.early = 0; }
+        if (!any) { np.n = 0; SleepConditionVariableSRW(&fd_cv, &lock, INFINITE, 0); continue; }
+        ReleaseSRWLockExclusive(&lock);              // until 10 ms went by, a socket got ready, or a knote was added
+        nap_poller(&np, 10);
+        AcquireSRWLockExclusive(&lock);
     }
 }
 static void fd_arm(knote *k) {           // lock held: added, or enabled again
@@ -538,6 +585,32 @@ static void fd_arm(knote *k) {           // lock held: added, or enabled again
         if (h) { CloseHandle(h); fd_owner = GetCurrentProcessId(); }
     }
     WakeConditionVariable(&fd_cv);
+    nap_wake();
+}
+
+// ---- files: EVFILT_VNODE ------------------------------------------------------------------
+static int vnode_look(knote *k) {        // lock held: gathers what happened; 0: its fd was closed, and the knote is gone
+    int closed = 0;
+    if (!k->vw) return 1;
+    k->vnotes |= vnw_take(k->vw, &closed) & k->kev.fflags;
+    if (closed) { knote_free(k); return 0; }
+    if (k->vnotes && !k->active) { k->active = 1; kn_upd(k); }   // disabled: delivered on EV_ENABLE
+    return 1;
+}
+void workq_vnodes(void) {                // from vnwatch.c's thread, when something happened
+    AcquireSRWLockExclusive(&lock);
+    for (knote *k = knotes, *next; k; k = next) { next = k->next; if (k->kev.filter == EVFILT_VNODE) vnode_look(k); }
+    kick();
+    ReleaseSRWLockExclusive(&lock);
+}
+
+void workq_signal(int sig) {             // from signal.c, on any thread: a signal was sent to the process
+    AcquireSRWLockExclusive(&lock);
+    int any = 0;
+    for (knote *k = knotes; k; k = k->next)
+        if (k->kev.filter == EVFILT_SIGNAL && (int)k->kev.ident == sig) { k->count++; k->active = 1; kn_upd(k); any = 1; }
+    if (any) kick();
+    ReleaseSRWLockExclusive(&lock);
 }
 
 // ---- timers ---------------------------------------------------------------------------
@@ -618,19 +691,19 @@ static int change(wloop *wl, const kev_qos *c) {    // lock held; 0 or an errno
                 (unsigned long long)c->ident, c->flags, c->fflags, (unsigned long long)c->udata, (unsigned long long)(wl ? wl->id : 0),
                 k ? "existing" : "new", (unsigned long long)(k ? k->kev.udata : 0));
     }
-    // accepted, and never fire here (yet): memory pressure (EVFILT_MEMORYSTATUS -14, EVFILT_VM -12),
-    // file changes (EVFILT_VNODE -4), signals (EVFILT_SIGNAL -6)
+    // accepted, and never fire here (yet): memory pressure (EVFILT_MEMORYSTATUS -14, EVFILT_VM -12)
     // XNUWIN_NO_EVFILT_PROC=1 (debugging): process events never fire either
     static int proc_off = -1;
     if (proc_off < 0) proc_off = getenv("XNUWIN_NO_EVFILT_PROC") != NULL;
-    int inert = c->filter == -14 || c->filter == -12 || c->filter == -4 || c->filter == -6 || (proc_off && c->filter == EVFILT_PROC);
+    int inert = c->filter == -14 || c->filter == -12 || (proc_off && c->filter == EVFILT_PROC);
     if (c->filter != EVFILT_USER && c->filter != EVFILT_TIMER && c->filter != EVFILT_MACHPORT && c->filter != EVFILT_READ && c->filter != EVFILT_WRITE && c->filter != EVFILT_SOCK &&
-        c->filter != EVFILT_WORKLOOP && c->filter != EVFILT_PROC && !inert) {
+        c->filter != EVFILT_WORKLOOP && c->filter != EVFILT_PROC && c->filter != EVFILT_SIGNAL && c->filter != EVFILT_VNODE && !inert) {
         static unsigned char seen[32];
         int f = -c->filter & 31;
         if (!seen[f]++) VLOG("kevent: filter %d not supported yet\n", c->filter);
         return D_ENOTSUP;
     }
+    if (k && c->filter == EVFILT_VNODE && !vnode_look(k)) k = NULL;   // an earlier fd's, of the same number
     int wlf = c->filter == EVFILT_WORKLOOP;
     // A synchronous drainer's end comes first, even with a stale state: refused, it would keep the workloop
     // from ever getting a thread again.
@@ -668,8 +741,14 @@ static int change(wloop *wl, const kev_qos *c) {    // lock held; 0 or an errno
             if ((r & 0xff) == 3) return 3;
             if ((r & 0xff) == 1) pseen = (uint64_t)r >> 8;
         }
+        struct vnw *vw = NULL;
+        if (c->filter == EVFILT_VNODE) {
+            int ve = 0;
+            vw = vnw_add((int64_t)c->ident, &ve);
+            if (ve) return ve;
+        }
         k = calloc(1, sizeof *k);
-        k->pseen = pseen;
+        k->pseen = pseen; k->vw = vw;
         k->kev = *c;
         k->wl = wl;
         k->next = knotes; knotes = k;
@@ -681,6 +760,7 @@ static int change(wloop *wl, const kev_qos *c) {    // lock held; 0 or an errno
     } else if (c->flags & EV_ADD) {      // modify
         k->kev.udata = c->udata; k->kev.qos = c->qos; k->kev.flags = c->flags;
         if (c->filter != EVFILT_USER) { k->kev.fflags = c->fflags; k->kev.data = c->data; }
+        if (c->filter == EVFILT_VNODE && !(k->vnotes &= c->fflags)) k->active = 0;
         memcpy(k->kev.ext, c->ext, sizeof c->ext);
     }
     if (c->flags & EV_DISABLE) k->disabled = 1;
@@ -800,6 +880,7 @@ static void wq_run(void *arg) {
         if (u.kind == W_KEVENT) flags |= WQ_FLAG_THREAD_KEVENT;
         if (u.kind == W_WORKLOOP) flags |= WQ_FLAG_THREAD_KEVENT | WQ_FLAG_THREAD_WORKLOOP;
         if (u.overcommit) flags |= WQ_FLAG_THREAD_OVERCOMMIT;
+        if (u.cooperative) flags |= WQ_FLAG_THREAD_COOPERATIVE;
     }
     b->wq_used = 1;
     b->wq_kind = u.kind;
@@ -822,7 +903,7 @@ static void wq_run(void *arg) {
         uint32_t pp = (flags << 5) & 0x1000000u;                       // a kevent thread: NEEDS_UNBIND
         if (flags & WQ_FLAG_THREAD_EVENT_MANAGER) pp |= PP_EVENT_MANAGER;
         else {
-            pp |= (flags << 15) & PP_OVERCOMMIT;
+            pp |= ((flags << 15) & PP_OVERCOMMIT) | ((flags << 3) & PP_COOPERATIVE);
             uint32_t q = flags & 0xff;
             if ((flags & WQ_FLAG_THREAD_PRIO_QOS) && q >= 1 && q <= 6) { pp += 1u << (q + 7); pp |= 0xff; }
         }
@@ -904,6 +985,7 @@ int workq_syscall(swapblk *b, uint32_t n, int64_t a1, int64_t a2, int64_t a3, in
             AcquireSRWLockExclusive(&lock);
             if (pp & PP_EVENT_MANAGER) mgr_req = 1;
             else if (pp & PP_OVERCOMMIT) req_oc[pp_qos(pp)] += cnt;
+            else if (pp & PP_COOPERATIVE) req_co[pp_qos(pp)] += cnt;
             else req[pp_qos(pp)] += cnt;
             kick();
             ReleaseSRWLockExclusive(&lock);
