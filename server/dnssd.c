@@ -17,7 +17,8 @@
 #include <string.h>
 #include <stdlib.h>
 
-#define LOG(...) do { fprintf(stderr, "[xnuwin-server] dnssd: " __VA_ARGS__); fflush(stderr); } while (0)
+#include "../common/logline.h"
+#define LOG(...) log_line("[xnuwin-server] dnssd: " __VA_ARGS__)
 #define VLOG(...) do { if (dnssd_verbose) LOG(__VA_ARGS__); } while (0)
 static int dnssd_verbose;
 

@@ -27,11 +27,11 @@
 #include <psapi.h>
 
 #define FORK_MAGIC 0x4B524F46u          // "FORK"
-#define MAX_FORK_FDS 256
+#define MAX_FORK_FDS 2560               // MAX_FDS (bsd.h)
 
 typedef struct {
-    int fd, kind, flags, cloexec;
-    uint64_t handle;
+    int fd, kind, flags, cloexec, sfam, stype, connected, made;
+    uint64_t handle, dir_pos, ofd;
     char mac_path[512];
 } fork_fd;
 
@@ -183,6 +183,7 @@ int xnuwin_each_child(int (*fn)(int32_t pid, int sig), int sig) {
 
 // ---- parent ---------------------------------------------------------------------------
 int64_t xnuwin_fork(swapblk *b, int *err) {
+    tmark("fork called");
     // The caller's state, from the gate's frame (kern.c): [0] its rbp, [1] the return
     // address in the stub, [-1..-10] rdi rsi r8 r9 r10 rbx r12 r13 r14 r15.
     uint64_t *f = b->gate_frame;
@@ -199,7 +200,6 @@ int64_t xnuwin_fork(swapblk *b, int *err) {
     HANDLE sec = CreateFileMappingA(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, sizeof(fork_blob), NULL);
     if (!sec) { *err = 12; return -1; }
     fork_blob *fb = MapViewOfFile(sec, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(fork_blob));
-    memset(fb, 0, sizeof *fb);
     fb->magic = FORK_MAGIC;
     fb->parent_pid = (DWORD)xnuwin_pid;
     sig_export(b, &fb->sig);
@@ -238,7 +238,9 @@ int64_t xnuwin_fork(swapblk *b, int *err) {
     STARTUPINFOA si; PROCESS_INFORMATION pi;
     memset(&si, 0, sizeof si); si.cb = sizeof si;
     fflush(stdout); fflush(stderr);
+    tmark("fork: starting the child");
     BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    tmark("fork: child created");
     bsd_fview_uninherit();
     free(cmd);
     int64_t pid = -1;
@@ -258,23 +260,33 @@ int64_t xnuwin_fork(swapblk *b, int *err) {
     UnmapViewOfFile(fb);
     free(runs);
     CloseHandle(sec); CloseHandle(ready); CloseHandle(self);
+    tmark("fork: back in the parent");
     if (pid < 0) { *err = 35; return -1; }       // EAGAIN
     b->sys_second = 0;                            // rdx = 0: parent
     return pid;
 }
 
 // ---- wait4 --------------------------------------------------------------------------------
-// options: WNOHANG (1); WUNTRACED/WCONTINUED are accepted (no job ever stops)
+// options: WNOHANG (1), WUNTRACED (2), WCONTINUED (0x10)
 int64_t xnuwin_wait4(swapblk *b, int64_t pid, int32_t *status, int options, void *rusage, int *err) {
     if (rusage) memset(rusage, 0, 144);
     for (;;) {
-        HANDLE hs[63]; int idx[63], n = 0;
+        HANDLE hs[63]; int idx[63], n = 0, jobs = options & (2 | 0x10);
         AcquireSRWLockShared(&child_lock);
+        for (int i = 0; jobs && i < nchildren; i++) {     // a child that stopped, or went on
+            DWORD cpid = children[i].pid;
+            int st = (pid <= 0 || cpid == (DWORD)pid) && WaitForSingleObject(children[i].h, 0) == WAIT_TIMEOUT ? sig_job_news((int32_t)cpid, options) : 0;
+            if (!st) continue;
+            ReleaseSRWLockShared(&child_lock);
+            if (status) *status = st;
+            return cpid;
+        }
         for (int i = 0; i < nchildren && n < 63; i++)
             if (pid <= 0 || children[i].pid == (DWORD)pid) { hs[n] = children[i].h; idx[n] = i; n++; }
         ReleaseSRWLockShared(&child_lock);
         if (!n) { *err = 10; return -1; }         // ECHILD
-        int r = (options & 1) ? (int)WaitForMultipleObjects((DWORD)n, hs, FALSE, 0) : sig_wait(b, n, hs, INFINITE);
+        int r = (options & 1) ? (int)WaitForMultipleObjects((DWORD)n, hs, FALSE, 0) : sig_wait(b, n, hs, jobs ? 50 : INFINITE);
+        if (jobs && !(options & 1) && r == -1) continue;  // look at the jobs again: no handle tells of a stop
         if (options & 1) { if (r == WAIT_TIMEOUT) return 0; if (r >= n) { *err = D_EINTR; return -1; } }
         else if (r < 0) { *err = D_EINTR; return -1; }   // a signal (SA_RESTART starts it over)
         AcquireSRWLockExclusive(&child_lock);
@@ -408,8 +420,7 @@ void fork_child_finish(swapblk *b) {
     fork_blob *fb = child_blob;
     {   // for proc_info: our parent and group; no path, the parent's program is ours
         extern DWORD xnuwin_ppid(void);
-        uint64_t pa[2] = { xnuwin_ppid(), (uint64_t)(uint32_t)xnuwin_pgid }, po[4];
-        server_call(b, OP_PROC_SET, pa, 2, NULL, 0, po, NULL, NULL);
+        procs_announce(b, xnuwin_ppid(), NULL, 0, NULL);
     }
     VLOG("fork child: copying %d regions of the parent's memory\n", fb->nregions);
     uint64_t t0 = prof_now();
@@ -438,6 +449,7 @@ void fork_child_finish(swapblk *b) {
     if (failed) LOG("fork child: %d regions could not be copied\n", failed);
     prof_fork_copy = prof_now() - t0;
     VLOG("fork child: memory copied\n");
+    tmark("child: memory copied");
     bsd_import_fds(fb->fds, fb->nfds);
     sig_import(b, &fb->sig);
     size_t psz;
@@ -446,6 +458,7 @@ void fork_child_finish(swapblk *b) {
     bsd_import_maps(fb->maps, fb->nmaps);
     if (fb->shreg_base) { extern void shreg_fork_child(HANDLE); shreg_fork_child(parent); }
     SetCurrentDirectoryA(fb->cwd);
+    tmark("child: files, shared region");
     xnuwin_stack_lo = fb->stack_lo; xnuwin_stack_hi = fb->stack_hi;
 
     // TSD: the parent's slots; slot 3 is our own thread port. The array itself, when the child
