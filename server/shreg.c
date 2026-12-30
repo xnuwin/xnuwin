@@ -16,7 +16,8 @@
 #include <string.h>
 #include <stdlib.h>
 
-#define LOG(...) fprintf(stderr, "[xnuwin-server] " __VA_ARGS__)
+#include "../common/logline.h"
+#define LOG(...) log_line("[xnuwin-server] " __VA_ARGS__)
 #define GRAN 0x10000ull                // Windows' allocation granularity: views start on it
 
 #define MAX_VIEWS 64
