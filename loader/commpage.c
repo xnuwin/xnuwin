@@ -67,8 +67,12 @@ static uint64_t cpu_caps(unsigned ncpu) {
 
 static uint64_t tsc_hz;
 
+// Measured once (30 ms): the programs this one starts get it in XNUWIN_TSC_HZ, so they start sooner and all count alike.
 static void calibrate_tsc(void) {
     LARGE_INTEGER f, q0, q1;
+    char v[32];
+    DWORD n = GetEnvironmentVariableA("XNUWIN_TSC_HZ", v, sizeof v);
+    if (n && n < sizeof v && (tsc_hz = strtoull(v, NULL, 10)) > 100000000ull) return;
     QueryPerformanceFrequency(&f);
     QueryPerformanceCounter(&q0);
     uint64_t t0 = __rdtsc();
@@ -76,6 +80,8 @@ static void calibrate_tsc(void) {
     QueryPerformanceCounter(&q1);
     uint64_t t1 = __rdtsc();
     tsc_hz = (uint64_t)((double)(t1 - t0) * (double)f.QuadPart / (double)(q1.QuadPart - q0.QuadPart));
+    snprintf(v, sizeof v, "%llu", (unsigned long long)tsc_hz);
+    SetEnvironmentVariableA("XNUWIN_TSC_HZ", v);
 }
 
 uint64_t commpage_tsc_hz(void) { return tsc_hz; }

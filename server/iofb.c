@@ -5,13 +5,37 @@
 
 static HANDLE fb_sec;                  // the VRAM section: the display header, then the pixels
 static xwd_header *fb_hdr;
-static uint32_t fb_w = 1440, fb_h = 900, fb_row;
+static uint32_t fb_w = 1440, fb_h = 900, fb_row, fb_scale = 1;
 static HANDLE fb_display_proc;
 static ionode *fb_node, *fb_display;   // the framebuffer and its display in the registry
 static HANDLE fb_input_ev;             // xnuwin-display sets it after each input event it puts in the header's ring
 
 // XNUWIN_DISPLAY_MODE=WxH picks the mode (default 1440x900; with XNUWIN_SEAMLESS, the primary monitor's size in
-// pixels, so macOS's screen lies 1:1 over the Windows desktop); the HID system's screen is the same size
+// pixels, so macOS's screen lies 1:1 over the Windows desktop); the HID system's screen is the same size.
+// XNUWIN_DISPLAY_SCALE=2: a Retina screen of that many points, so twice the pixels each way (1440x900: 2880x1800)
+// Without WxH, the screen follows the window's size once it runs (fb_follow).
+// =full: the primary monitor's own pixels (xnuwin-display then covers it, without a frame); =fit: as many as a window has
+// there beside the taskbar. With either, a Retina screen keeps these pixels, for half as many points.
+static int fb_fit, fb_fixed;
+static int fb_monitor(int window) {
+    DEVMODEW dm = { .dmSize = sizeof dm };
+    if (!EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &dm)) return 0;
+    uint32_t w = dm.dmPelsWidth, h = dm.dmPelsHeight;
+    if (window) {
+        MONITORINFO mi = { sizeof mi };                                  // in this program's units: scaled, it isn't told the monitor's
+        RECT r = { 0, 0, 0, 0 };
+        GetMonitorInfoW(MonitorFromPoint((POINT){ 0, 0 }, MONITOR_DEFAULTTOPRIMARY), &mi);
+        AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
+        LONG mw = mi.rcMonitor.right - mi.rcMonitor.left, mh = mi.rcMonitor.bottom - mi.rcMonitor.top;
+        if (mw <= 0 || mh <= 0) return 0;
+        w = (uint32_t)((int64_t)(mi.rcWork.right - mi.rcWork.left - (r.right - r.left) - 1) * w / mw);
+        h = (uint32_t)((int64_t)(mi.rcWork.bottom - mi.rcWork.top - (r.bottom - r.top) - 1) * h / mh);
+    }
+    w &= ~1u; h &= ~1u;
+    if (w < 640 || h < 480 || w > 7680 || h > 4320) return 0;
+    fb_w = w; fb_h = h;
+    return 1;
+}
 static void fb_mode(void) {
     if (fb_row) return;
     char v[MAX_PATH];
@@ -21,15 +45,21 @@ static void fb_mode(void) {
         dm.dmPelsWidth <= 7680 && dm.dmPelsHeight <= 4320) { fb_w = dm.dmPelsWidth; fb_h = dm.dmPelsHeight; }
     if (GetEnvironmentVariableA("XNUWIN_DISPLAY_MODE", v, sizeof v)) {
         unsigned w, h;
-        if (sscanf(v, "%ux%u", &w, &h) == 2 && w >= 640 && h >= 480 && w <= 7680 && h <= 4320) { fb_w = w; fb_h = h; }
+        if (!strcmp(v, "full") || !strcmp(v, "fit")) fb_fit = fb_monitor(v[1] == 'i');
+        else if (sscanf(v, "%ux%u", &w, &h) == 2 && w >= 640 && h >= 480 && w <= 7680 && h <= 4320) { fb_w = w; fb_h = h; fb_fixed = 1; }
     }
+    if (GetEnvironmentVariableA("XNUWIN_DISPLAY_SCALE", v, sizeof v) && v[0] == '2' && fb_w <= 3840 && fb_h <= 2160) { fb_scale = 2; if (!fb_fit) { fb_w *= 2; fb_h *= 2; } }
     fb_row = xwd_row_bytes(fb_w);
     hid_w = (int)fb_w; hid_h = (int)fb_h;
 }
+#define FB_MAX_W 3840
+#define FB_MAX_H 2400
+static uint32_t fb_max_w, fb_max_h;
 static int fb_vram(void) {
     if (fb_hdr) return 1;
     fb_mode();
-    uint64_t size = xwd_section_size(fb_w, fb_h);
+    fb_max_w = fb_w > FB_MAX_W ? fb_w : FB_MAX_W; fb_max_h = fb_h > FB_MAX_H ? fb_h : FB_MAX_H;
+    uint64_t size = xwd_section_size(fb_max_w, fb_max_h);           // room for the largest screen: its size may change
     SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };             // inheritable: xnuwin-display gets it
     fb_sec = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, (DWORD)(size >> 32), (DWORD)size, NULL);
     if (!fb_sec) return 0;
@@ -38,6 +68,7 @@ static int fb_vram(void) {
     fb_hdr->magic = XWD_MAGIC; fb_hdr->version = XWD_VERSION; fb_hdr->section_size = size;
     fb_hdr->width = fb_w; fb_hdr->height = fb_h; fb_hdr->row_bytes = fb_row; fb_hdr->format = XWD_FMT_BGRA8;
     fb_hdr->mode_gen = 1;
+    char sl[8]; fb_hdr->follow = !fb_fixed && !(GetEnvironmentVariableA("XNUWIN_SEAMLESS", sl, sizeof sl) && strcmp(sl, "0"));
     uint8_t *px = (uint8_t *)fb_hdr + XWD_FB_OFFSET;               // dark grey until WindowServer draws
     for (uint32_t y = 0; y < fb_h; y++) for (uint32_t x = 0; x < fb_w; x++) ((uint32_t *)(px + (size_t)y * fb_row))[x] = 0xFF202020u;
     VLOG("iokit: framebuffer VRAM %ux%u, %u bytes a row, section %llu bytes\n", fb_w, fb_h, fb_row, (unsigned long long)size);
@@ -127,6 +158,7 @@ static uint64_t fb_mach_time(void) {
 // xnuwin-display shows its latest contents at the Windows monitor's rate (a laptop panel may run at 48 Hz, and
 // WindowServer, so every app's frames, followed that). XNUWIN_DISPLAY_HZ=n: n Hz; 0: the display's presents (the
 // header's vblank count), or 60 Hz while there is no display.
+static void fb_window_size(uint32_t w, uint32_t h);
 static DWORD WINAPI fb_vbl_thread(void *arg) {
     (void)arg;
     HANDLE tm = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
@@ -168,6 +200,10 @@ static DWORD WINAPI fb_vbl_thread(void *arg) {
         fb_put64(72, delta); fb_put64(104, delta);                  // vblDelta, vblDeltaReal
         MemoryBarrier();
         fb_put64(64, now);                                          // vblTime
+        static uint32_t ww, wh, told_w, told_h, still;              // the window's size: once it has stood still for 1/3 s
+        uint32_t nw = fb_hdr->want_w, nh = fb_hdr->want_h;
+        if (nw != ww || nh != wh) { ww = nw; wh = nh; still = 0; }
+        else if (fb_hdr->follow && nw && nh && (nw != told_w || nh != told_h) && ++still >= 20) { told_w = nw; told_h = nh; still = 0; fb_window_size(nw, nh); }
     }
     return 0;
 }
@@ -207,14 +243,14 @@ static int32_t fb_create_cursor(uint32_t version, uint32_t w, uint32_t ww) {
     return 0;
 }
 
-static void fb_pixel_info(uint8_t *p) {                            // IOPixelInformation, 172 bytes
+static void fb_pixel_info(uint8_t *p, uint32_t w, uint32_t h) {                          // IOPixelInformation, 172 bytes
     memset(p, 0, 172);
-    uint32_t v[6] = { fb_row, 0, 32, 2, 3, 8 };                     // bytesPerRow/Plane, bitsPerPixel, kIORGBDirectPixels, components, bits each
+    uint32_t v[6] = { xwd_row_bytes(w), 0, 32, 2, 3, 8 };                     // bytesPerRow/Plane, bitsPerPixel, kIORGBDirectPixels, components, bits each
     memcpy(p, v, sizeof v);
     uint32_t masks[3] = { 0x00FF0000, 0x0000FF00, 0x000000FF };
     memcpy(p + 24, masks, sizeof masks);
     memcpy(p + 88, "--------RRRRRRRRGGGGGGGGBBBBBBBB", 32);
-    memcpy(p + 156, &fb_w, 4); memcpy(p + 160, &fb_h, 4);           // activeWidth, activeHeight
+    memcpy(p + 156, &w, 4); memcpy(p + 160, &h, 4);           // activeWidth, activeHeight
 }
 
 static int32_t fb_attribute_get(uint32_t a, uint64_t *out) {
@@ -246,13 +282,46 @@ static const char *fb_sel_name[] = { "CreateSharedCursor", "GetPixelInformation"
     "SetNewCursor", "SetGammaTable", "SetCursorVisible", "SetCursorPosition", "AcknowledgeNotification", "SetColorConvertTable",
     "SetCLUTWithEntries", "ValidateDetailedTiming", "GetAttribute", "SetAttribute", "SetHibernateGammaTable" };
 
-// The one mode, however a caller names it: its ID, 0 (kIODisplayModeIDCurrent), the alias set, or the alias base form
-static int fb_is_mode(uint64_t m) {
+// The modes: the one in use (fb_mode_id, fb_w x fb_h), and the one the window's new size asks for, until macOS takes it.
+// A size gets a new ID each time: macOS keeps what it knows of an ID.
+static uint32_t fb_mode_id = FB_MODE_ID, fb_next_id, fb_next_w, fb_next_h, fb_last_id = FB_MODE_ID;
+// A mode however a caller names it: its ID, 0 (kIODisplayModeIDCurrent), the alias set, or the alias base form
+static int fb_is_mode(uint64_t m, uint32_t *w, uint32_t *h) {
     uint32_t v = (uint32_t)m;
-    return v == FB_MODE_ID || v == 0 || (fb_alias_mode != 0xFFFFFFFF && v == fb_alias_mode) || v == (0x40000000u | FB_MODE_ID);
+    if (fb_next_id && (v == fb_next_id || v == (0x40000000u | fb_next_id))) { *w = fb_next_w; *h = fb_next_h; return 1; }
+    *w = fb_w; *h = fb_h;
+    return v == fb_mode_id || v == 0 || (fb_alias_mode != 0xFFFFFFFF && v == fb_alias_mode) || v == (0x40000000u | fb_mode_id);
+}
+static void fb_take_next(void) {                                    // macOS chose the new mode: the framebuffer has its size now
+    LOG("iokit: the screen is %ux%u now (was %ux%u)\n", fb_next_w, fb_next_h, fb_w, fb_h);
+    fb_w = fb_next_w; fb_h = fb_next_h; fb_row = xwd_row_bytes(fb_w); fb_mode_id = fb_next_id; fb_next_id = 0;
+    fb_alias_mode = 0xFFFFFFFF;
+    hid_w = (int)fb_w; hid_h = (int)fb_h;
+    if (!fb_hdr) return;
+    memset((uint8_t *)fb_hdr + XWD_FB_OFFSET, 0, (size_t)fb_row * fb_h);
+    fb_hdr->width = fb_w; fb_hdr->height = fb_h; fb_hdr->row_bytes = fb_row;
+    MemoryBarrier(); fb_hdr->mode_gen++;
+}
+// The window has had another size for a while (fb_vbl_thread): offer it as a mode and say the connection changed, as a
+// Mac's driver does when another monitor is plugged in. CoreDisplay then asks for the modes again.
+static void fb_window_size(uint32_t w, uint32_t h) {
+    l_lock();
+    if (w > fb_max_w) w = fb_max_w;
+    if (h > fb_max_h) h = fb_max_h;
+    if (w < 640) w = 640;
+    if (h < 480) h = 480;
+    if (w >= 2560) { w &= ~1u; h &= ~1u; }                          // large enough for a Retina mode: half of it, whole points
+    if (w == fb_w && h == fb_h) fb_next_id = 0;
+    else {
+        fb_next_id = ++fb_last_id; fb_next_w = w; fb_next_h = h;
+        LOG("iokit: the window is %ux%u: offered as mode %u\n", w, h, fb_next_id);
+        io_tell(fb_node, 0xE0000020u);                              // kIOMessageServiceIsSuspended
+    }
+    l_unlock();
 }
 static int32_t fb_method_impl(ioconn *cn, iocall *c) {
     const uint64_t *in = c->sin;
+    uint32_t w, h;
     if (cn->type == 1) return kIOReturnUnsupported;                // the shared connection has no methods
     switch (c->sel) {
     case 0: if (c->nsin < 3) return kIOReturnBadArgument;          // CreateSharedCursor(version, maxWidth, maxWaitWidth)
@@ -260,28 +329,29 @@ static int32_t fb_method_impl(ioconn *cn, iocall *c) {
     case 1:                                                         // GetPixelInformation(mode, depth, aperture)
         if (c->nsin < 3) return kIOReturnBadArgument;
         if (in[2] || in[1]) return kIOReturnUnsupportedMode;
-        if (!fb_is_mode(in[0])) return kIOReturnBadArgument;
-        fb_pixel_info(c->iout); c->niout = 172;
+        if (!fb_is_mode(in[0], &w, &h)) return kIOReturnBadArgument;
+        fb_pixel_info(c->iout, w, h); c->niout = 172;
         return 0;
     case 2:                                                         // GetCurrentDisplayMode -> mode, depth
-        c->sout[0] = fb_alias_mode != 0xFFFFFFFF ? fb_alias_mode : FB_MODE_ID; c->sout[1] = 0; c->nsout = 2;
+        c->sout[0] = fb_alias_mode != 0xFFFFFFFF ? fb_alias_mode : fb_mode_id; c->sout[1] = 0; c->nsout = 2;
         return 0;
     case 3: return 0;                                               // SetStartupDisplayMode
     case 4: {                                                       // SetDisplayMode(mode, depth)
         if (c->nsin < 2) return kIOReturnBadArgument;
         uint32_t m = (uint32_t)in[0];
+        if (fb_next_id && (m & ~0x40000000u) == fb_next_id) { if (in[1]) return kIOReturnUnsupportedMode; fb_take_next(); return 0; }
         if (m & 0x40000000) { fb_alias_mode = m & ~0x40000000u; return 0; }   // an alias: no change
-        if (m && m != FB_MODE_ID) return kIOReturnUnsupportedMode;
+        if (m && m != fb_mode_id) return kIOReturnUnsupportedMode;
         if (in[1]) return kIOReturnUnsupportedMode;
         fb_alias_mode = 0xFFFFFFFF;
         return 0;
     }
     case 5: {                                                       // GetInformationForDisplayMode(mode) -> IODisplayModeInformation (+ timing)
         if (c->nsin < 1 || c->maxiout < 36) return kIOReturnBadArgument;
-        if (!fb_is_mode(in[0])) return kIOReturnUnsupportedMode;
+        if (!fb_is_mode(in[0], &w, &h)) return kIOReturnUnsupportedMode;
         uint32_t n = c->maxiout < sizeof c->iout ? c->maxiout : (uint32_t)sizeof c->iout;
         memset(c->iout, 0, n);
-        uint32_t info[5] = { fb_w, fb_h, 0, 0, 0x3 };               // nominal size, refresh 0 (a boot display), max depth 0, valid|safe
+        uint32_t info[5] = { w, h, 0, 0, 0x3 };                     // nominal size, refresh 0 (a boot display), max depth 0, valid|safe
         memcpy(c->iout, info, sizeof info);
         c->niout = n;                                               // the size asked for (timing, if any, left zero: not valid)
         return 0;
@@ -289,7 +359,8 @@ static int32_t fb_method_impl(ioconn *cn, iocall *c) {
     case 6: c->sout[0] = 1; c->nsout = 1; return 0;                 // GetDisplayModeCount
     case 7: {                                                       // GetDisplayModes -> IODisplayModeID[]
         if (c->maxiout < 4) return kIOReturnBadArgument;
-        int32_t id = FB_MODE_ID; memcpy(c->iout, &id, 4); c->niout = 4;
+        uint32_t id = fb_next_id ? fb_next_id : fb_mode_id;         // only the new one: with the old one still there, macOS keeps to that
+        memcpy(c->iout, &id, 4); c->niout = 4;
         return 0;
     }
     case 8: c->sout[0] = 0; c->nsout = 1; return 0;                 // GetVRAMMapOffset: the VRAM starts at pixel (0,0)
@@ -386,7 +457,7 @@ static int fb_memory(ioconn *cn, uint32_t type, HANDLE *sec, uint64_t *size, uin
     if (type == kIOFBVRAMMemory || type == 0) {
         if (!fb_vram()) return kIOReturnNoMemory;
         *sec = fb_sec; *off = XWD_FB_OFFSET;
-        *size = ((uint64_t)fb_row * fb_h + 0xFFF) & ~0xFFFull;
+        *size = ((uint64_t)xwd_row_bytes(fb_max_w) * fb_max_h + 0xFFF) & ~0xFFFull;   // whatever size it gets
         return 0;
     }
     VLOG("iokit: framebuffer memory type %u (connection type %u): none\n", type, cn->type);
@@ -445,14 +516,14 @@ static void fb_registry(void) {
     iv_add(fb->props, "IOPMStrictTreeOrder", iv_bool(1));
     iv_add(fb->props, "IOFBTransform", iv_num(0, 64));
     iv_add(fb->props, "IOFramebufferOpenGLIndex", iv_num(0, 64));
-    iv_add(fb->props, "IOFBMemorySize", iv_num((uint64_t)fb_row * fb_h, 32));
+    iv_add(fb->props, "IOFBMemorySize", iv_num((uint64_t)xwd_row_bytes(FB_MAX_W) * FB_MAX_H, 32));
     iv_add(fb->props, "IOFBGammaWidth", iv_num(8, 32));
     iv_add(fb->props, "IOFBGammaCount", iv_num(256, 32));
     iv_add(fb->props, "IOFBGammaHeaderSize", iv_num(12, 32));
     iv_add(fb->props, "IOFBProbeOptions", iv_num(1, 32));
     iv_add(fb->props, "IOFBNeedsRefresh", iv_bool(0));
     iv_add(fb->props, "IOFBCursorInfo", iv_new(IV_ARRAY));                  // no hardware cursor
-    iv_add(fb->props, "IOFBUIScale", iv_data("\x01\x00\x00\x00", 4));
+    iv_add(fb->props, "IOFBUIScale", iv_data(fb_scale == 2 ? "\x02\x00\x00\x00" : "\x01\x00\x00\x00", 4));
     iv_add(fb->props, "boot-gamma-restored", iv_data("\x00\x00\x00\x00", 4));
     iv_add(fb->props, "IONDRVFramebufferGeneration", iv_data("\x01\x00\x00\x00\x00\x00\x00\x00", 8));
     iv_add(fb->props, "IODisplayParameters", iv_new(IV_DICT));

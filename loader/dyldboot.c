@@ -109,6 +109,26 @@ static int map_macho(const char *winpath, const char *name, uint32_t want_type, 
     return 1;
 }
 
+// Does the program get OpenGL on the PC's GPU (gl/: XnuwinGL.dylib, there if it is installed)? When it names OpenGL or
+// GLUT among its libraries, or is an app that isn't Apple's (a game's SDL opens OpenGL later).
+// XNUWIN_GL=0 in Windows' environment: no program does.
+#define XNUWIN_GL "/Library/Xnuwin/XnuwinGL.dylib"
+static int wants_gl(const uint8_t *mh, const char *root, const char *exe_mac) {
+    char p[MAX_PATH + 64], v[8];
+    if (GetEnvironmentVariableA("XNUWIN_GL", v, sizeof v) && *v == '0') return 0;
+    snprintf(p, sizeof p, "%s\\Library\\Xnuwin\\XnuwinGL.dylib", root);
+    if (GetFileAttributesA(p) == INVALID_FILE_ATTRIBUTES) return 0;
+    if (strstr(exe_mac, ".app/Contents/MacOS/") && strncmp(exe_mac, "/System/", 8)) return 1;
+    const uint8_t *lc = mh + 32;
+    for (uint32_t i = 0; i < *(const uint32_t *)(mh + 16); lc += *(const uint32_t *)(lc + 4), i++) {
+        uint32_t cmd = *(const uint32_t *)lc & 0x7fffffff;
+        if (cmd != 0xc && cmd != 0x18) continue;                    // LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB
+        const char *n = (const char *)lc + *(const uint32_t *)(lc + 8);
+        if (strstr(n, "/OpenGL.framework/") || strstr(n, "/GLUT.framework/")) return 1;
+    }
+    return 0;
+}
+
 void xnuwin_dyld_boot(swapblk *b, const char *root, const char *exe_win, const char *exe_mac,
                       int argc, char **argv, char **envp, char **apple) {
     macho_map m, d;
@@ -128,13 +148,15 @@ void xnuwin_dyld_boot(swapblk *b, const char *root, const char *exe_win, const c
     // reserves 512 MB at 0x600000000000 that XNU backs page by page, but Windows commits
     // all of it, so each process would cost 512 MB of the commit limit (launchd's ~80 daemons:
     // more than the paging file holds)
-    int ne = 0, na = 0, nano = 0;
-    while (envp[ne]) nano |= !strncmp(envp[ne++], "MallocNanoZone=", 15);
+    int ne = 0, na = 0, nano = 0, ins = 0;
+    while (envp[ne]) { nano |= !strncmp(envp[ne], "MallocNanoZone=", 15); ins |= !strncmp(envp[ne++], "DYLD_INSERT_LIBRARIES=", 22); }
+    int gl = !ins && wants_gl(m.mh, root, exe_mac);
     while (apple[na]) na++;
-    if (!nano) {
-        char **e2 = _alloca(sizeof(char *) * (size_t)(ne + 2));
+    if (!nano || gl) {
+        char **e2 = _alloca(sizeof(char *) * (size_t)(ne + 3));
         memcpy(e2, envp, sizeof(char *) * (size_t)ne);
-        e2[ne++] = "MallocNanoZone=0";
+        if (!nano) e2[ne++] = "MallocNanoZone=0";
+        if (gl) e2[ne++] = "DYLD_INSERT_LIBRARIES=" XNUWIN_GL;      // which takes it out again, for the programs this one starts
         e2[ne] = NULL;
         envp = e2;
     }

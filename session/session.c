@@ -44,6 +44,14 @@ static int run(char *const argv[]) {
     return waitpid_(pid, &st, 0) == pid ? (st >> 8) & 0xff : -1;
 }
 
+static int finder_pid(void) {                             // 0: not running
+    int (*all)(int *, int) = sym("proc_listallpids"), (*pname)(int, char *, u32) = sym("proc_name");
+    static int pids[4096];
+    int n = all && pname ? all(pids, sizeof pids) : 0;
+    for (int i = 0; i < n && i < 4096; i++) { char nm[64] = ""; if (pname(pids[i], nm, sizeof nm) > 0 && !strcmp(nm, "Finder")) return pids[i]; }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) { printf("usage: session <user> [program [args...] [-- program ...]]\n"); return 2; }
     // started by launchd in loginwindow's place ("loginwindow console"): the user from /Library/Xnuwin/session-user
@@ -283,6 +291,7 @@ int main(int argc, char **argv) {
         char *args[64]; int na = 0;
         for (int k = i; k < j && na < 63; k++) args[na++] = argv[k];
         args[na] = 0;
+        if (!na) { i = j + 1; continue; }                  // "--" alone: the whole login, with no app of its own
         void *attr = 0; int pid = 0, sr = -1;
         if (spawn && attr_init && set_uid && set_gid && !attr_init(&attr)) {
             set_gid(&attr, gid); set_uid(&attr, uid);
@@ -296,6 +305,12 @@ int main(int argc, char **argv) {
     // the login on, Finder at least); with none, every activation, by click too, is refused, and keys go nowhere.
     // So, as loginwindow brings the login's apps up: the last app started, once it has checked in (it has a process
     // serial number), put in front with the entitlement com.apple.private.skylight.unconditional-activation.
+    // With no app given: Finder, which launchd starts; the first login of a new Mac takes minutes
+    if (argc > 2 && !front_pid) {
+        int t = 0;
+        for (; !front_pid && t < 1800; t++) if (!(front_pid = finder_pid())) sleep(1);
+        printf("session: Finder is pid %d (after %d s)\n", front_pid, t);
+    }
     if (front_pid) {
         void *hi = dlopen("/System/Library/Frameworks/ApplicationServices.framework/Versions/A/Frameworks/HIServices.framework/Versions/A/HIServices", 1);
         void *sl2 = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", 1);
@@ -309,5 +324,19 @@ int main(int argc, char **argv) {
         }
         printf("session: pid %d in front: %d (after %d s)\n", front_pid, r2, tries);
     }
-    for (;;) sleep(3600);                                  // the session is this connection's: stay
+    // the session is this connection's: stay. And as loginwindow does, start Finder again when it has ended (its job has
+    // no KeepAlive); not more than five times in ten minutes
+    int (*alive)(int, int) = sym("kill"), finder = 0, times = 0;
+    for (int s = 0;; s += 3) {
+        sleep(3);
+        if (s >= 600) s = times = 0;
+        if (finder && alive && !alive(finder, 0)) continue;
+        int had = finder; finder = finder_pid();
+        if (!had || finder || times >= 5) continue;
+        times++;
+        char job[64]; snprintf(job, sizeof job, "gui/%d/com.apple.Finder", uid);
+        char *args[] = { "/bin/launchctl", "kickstart", job, 0 };
+        printf("session: Finder ended, started again: %d\n", run(args));
+        finder = had;                                      // looked for again until it is there
+    }
 }
