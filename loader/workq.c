@@ -579,7 +579,10 @@ static void timer_arm(knote *k) {        // lock held
     k->count = 0; k->active = 0; kn_upd(k);
     if (f & NOTE_ABSOLUTE) {
         k->period = 0;
-        if (f & (NOTE_MACHTIME | NOTE_MACH_CONTINUOUS_TIME)) k->deadline = ns ? ns : 1;
+        // Only NOTE_MACHTIME means mach time. libdispatch's wall-clock timers have NOTE_NSECONDS | NOTE_MACH_CONTINUOUS_TIME:
+        // the time of day in ns, counted through sleep. Taken for mach time they were due in 57 years, and came only when
+        // another timer of the program woke libdispatch: the menu bar's clock stood still.
+        if (f & NOTE_MACHTIME) k->deadline = ns ? ns : 1;
         else { uint64_t w = wall_ns(); k->deadline = now + (ns > w ? ns - w : 0); }
     } else {
         k->period = (k->kev.flags & EV_ONESHOT) ? 0 : ns;
@@ -633,8 +636,11 @@ static int change(wloop *wl, const kev_qos *c) {    // lock held; 0 or an errno
     }
     int wlf = c->filter == EVFILT_WORKLOOP;
     // A synchronous drainer's end comes first, even with a stale state: refused, it would keep the workloop
-    // from ever getting a thread again.
-    if (wlf && wl && (c->fflags & NOTE_WL_END_OWNERSHIP) && wl->owner) { wl->owner = 0; kick(); }
+    // from ever getting a thread again. Only its own: a waiter that was woken deletes its knote with NOTE_WL_END_OWNERSHIP too,
+    // when the queue may be another waiter's already; taken from that one, the queue was handed to a thread while it was
+    // drained ("Invalid wlh state"). As filt_wlupdate in XNU.
+    int ends = wlf && wl && (c->fflags & NOTE_WL_END_OWNERSHIP) && wl->owner && wl->owner == (blk()->thread_port & 0xfffffffcu);
+    if (ends) { wl->owner = 0; kick(); }
     // Any workloop change made against a queue state that has since changed is refused, as XNU's
     // filt_wlupdate does: nothing is applied. A drain's end (EV_DELETE) is refused while the queue has
     // new work, so the thread looks again; a thread request (EV_ADD, NOTE_WL_IGNORE_ESTALE) made before
@@ -642,7 +648,10 @@ static int change(wloop *wl, const kev_qos *c) {    // lock held; 0 or an errno
     // libdispatch's "Invalid wlh state").
     if (wlf && wl_stale(c)) return (c->fflags & NOTE_WL_IGNORE_ESTALE) ? 0 : D_ESTALE;
     if (c->flags & EV_DELETE) {
-        if (!k) return wlf ? 0 : D_ENOENT;
+        // A wake for a dispatch_sync waiter that isn't here yet: ENOENT, and libdispatch leaves the wake here for it (EV_ADD,
+        // NOTE_WL_SYNC_WAKE). Told that all was well, it didn't, and the waiter slept for ever: runningboardd, and with it
+        // every program that asked it (Safari's pages, System Settings).
+        if (!k) return wlf && !(c->fflags & NOTE_WL_SYNC_WAKE) ? 0 : D_ENOENT;
         // XNU's kevent_register: deleting a disabled EV_DISPATCH2 knote (delivered, or disabled by its owner) without
         // EV_ENABLE is deferred: EINPROGRESS, and the owner's delete with EV_ENABLE (after its event) drops it
         if (kq_defer() && !(c->flags & EV_ENABLE) && (k->kev.flags & EV_DISPATCH2) == EV_DISPATCH2 && k->disabled) {
@@ -705,7 +714,8 @@ static int change(wloop *wl, const kev_qos *c) {    // lock held; 0 or an errno
         // the queue's drain lock holder, from the state the change was made against (validated above): a
         // thread that drains it synchronously owns it, and no workloop thread is handed it meanwhile
         if ((c->fflags & NOTE_WL_DISCOVER_OWNER) && wl && c->ext[1]) {
-            wl->owner = (uint32_t)c->ext[3] & 0xfffffffcu;           // DLOCK_OWNER_MASK; 0: nobody
+            // (as it is now: the mask needn't have the owner in it)
+            wl->owner = (uint32_t)*(volatile uint64_t *)c->ext[1] & 0xfffffffcu;   // DLOCK_OWNER_MASK; 0: nobody
             if (!wl->owner) kick();
         }
         if (c->fflags & NOTE_WL_THREAD_REQUEST) k->active = 1;   // a thread for the workloop

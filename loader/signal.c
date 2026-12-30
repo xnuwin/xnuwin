@@ -277,7 +277,7 @@ static const char *watch_mapping(uint64_t pc, uint64_t *off) {
 static void watch_stack(const uint64_t *gf) {
     extern const char *shreg_symbolize(uint64_t pc, char *out, size_t n);
     uint64_t pc = gf[1], fp = gf[0];
-    for (int depth = 0; depth < 40 && pc; depth++) {
+    for (int depth = 0; depth < 200 && pc; depth++) {
         uint64_t off = 0;
         char sym[256];
         const char *f = watch_mapping(pc, &off);
