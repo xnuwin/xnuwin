@@ -69,6 +69,23 @@ void xnuwin_backtrace(uint64_t pc, uint64_t fp) {
 
 int watch_hit(EXCEPTION_POINTERS *ep);
 void watch_init(void);
+// A macOS program that leaks must not take the PC with it: a Mac swaps and warns, but Windows refuses every program's
+// allocations once the commit limit is reached (a preview agent that retried a failing step for ever reached 45 GB in
+// ten minutes). So each process may commit XNUWIN_PROCESS_GB at most (default 12, 0: no limit), by a job object. The
+// programs it starts are in the same job, so only the first one makes it.
+static void limit_memory(void) {
+    char v[16] = ""; int gb = GetEnvironmentVariableA("XNUWIN_PROCESS_GB", v, sizeof v) ? atoi(v) : 12;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION li = { 0 };
+    if (gb <= 0) return;
+    if (QueryInformationJobObject(NULL, JobObjectExtendedLimitInformation, &li, sizeof li, NULL) &&
+        (li.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_PROCESS_MEMORY)) return;   // inherited
+    memset(&li, 0, sizeof li);
+    li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+    li.ProcessMemoryLimit = (SIZE_T)gb << 30;
+    HANDLE job = CreateJobObjectA(NULL, NULL);             // the handle stays open: the job lives as long as its processes
+    if (!job || !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li) || !AssignProcessToJobObject(job, GetCurrentProcess()))
+        VLOG("no memory limit for this process (error %lu)\n", GetLastError());
+}
 static LONG CALLBACK veh(PEXCEPTION_POINTERS ep) {
     // first: a first write to a page of the shared cache's data, from any code (shreg.c: "the data"). Nothing here
     // may touch the TEB, which may hold macOS's TSD.
@@ -326,6 +343,7 @@ int main(int argc, char **argv) {
 
     tls_idx = TlsAlloc();
     if (tls_idx >= 64) DIE("TLS index %lu outside TEB TlsSlots\n", tls_idx);
+    limit_memory();
     AddVectoredExceptionHandler(1, veh);
     watch_init();
     kern_init();
