@@ -12,7 +12,8 @@
 #include <string.h>
 #include <stdlib.h>
 
-#define LOG(...) fprintf(stderr, "[xnuwin-server] " __VA_ARGS__)
+#include "../common/logline.h"
+#define LOG(...) log_line("[xnuwin-server] " __VA_ARGS__)
 
 // What WindowServer, a login and an app's first window need before anything asks for it. Daemons and agents both;
 // a user adds names in <root>\.xnuwin\boot-services, one per line.

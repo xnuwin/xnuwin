@@ -10,7 +10,7 @@ current-version: 1351
 exports:
   - targets:     [ x86_64-macos ]
     symbols:     [ dyld_stub_binder, _write, _read, _getpid, __exit, ___error,
-                   _mach_task_self_, _posix_spawn, _gettimeofday, _environ, __dispatch_source_type_proc, _dispatch_get_global_queue, _dispatch_source_create, _dispatch_set_context,
+                   _mach_task_self_, _ftruncate, _fchmod, _mmap, _mach_timebase_info, _memcpy, _memset, _posix_spawn, _gettimeofday, _environ, __dispatch_source_type_proc, _dispatch_get_global_queue, _dispatch_source_create, _dispatch_set_context,
                    _dispatch_source_set_event_handler_f, _dispatch_resume, _dispatch_source_cancel, _dispatch_semaphore_create,
                    _dispatch_semaphore_wait, _dispatch_semaphore_signal, _dispatch_time, _mach_thread_self, _mach_reply_port, _mach_host_self,
                    _mig_get_reply_port, _mach_vm_allocate, _mach_vm_deallocate,
