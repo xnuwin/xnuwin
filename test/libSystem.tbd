@@ -35,5 +35,5 @@ exports:
                    _pthread_kill, _sigaction, _pthread_sigmask,
                    _mach_port_insert_member, _mach_port_extract_member,
                    _mk_timer_create, _mk_timer_arm, _mk_timer_cancel, _mk_timer_destroy,
-                   _bootstrap_port, _bootstrap_look_up ]
+                   _bootstrap_port, _bootstrap_look_up, _memset ]
 ...
