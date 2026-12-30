@@ -9,7 +9,7 @@
 
 enum {
     OP_HELLO = 1,          // a[0] = thread port name made by OP_THREAD_PORT_NEW, or 0; a[1] macOS pid;
-                           //   a[2] = 1 << 32 | uid (the process's identity, for audit tokens)
+                           //   a[2] = 1 << 32 | uid (the process's identity, for audit tokens); a[3] = the thread's Windows id
                            //   -> o[0] task port, o[1] host port, o[2] thread port
     OP_PORT_ALLOCATE,      // a[0] = right                     -> o[0] name
     OP_PORT_DEALLOCATE,    // a[0] = name
@@ -29,11 +29,13 @@ enum {
     OP_PORT_WAIT,          // a[0] = receive right, a[1] = timeout (ms): wait until a message is queued, receive
                            //   nothing (kevent's EVFILT_MACHPORT) -> 0, MACH_RCV_TIMED_OUT, _PORT_DIED or _INVALID_NAME
     OP_PORT_TYPE,          // a[0] = name -> o[0] mach_port_type_t (MACH_PORT_TYPE_SEND, _RECEIVE, ...)
-    OP_TASK_INHERIT,       // posix_spawn, before the child runs: a[0] = its Windows pid. Its task gets the caller's
+    OP_TASK_INHERIT,       // posix_spawn, before the child runs: a[0] = its Windows pid, a[1] 1: in a session of its own.
+                           //   Its task gets the caller's
                            //   bootstrap and registered ports, then the payload's u32 pairs {which, name in the
                            //   caller}: which < 16 a special port, 100 + i registered port i
-    OP_PROC_SET,           // once, before the program runs: a[0] macOS parent pid, a[1] process group; payload the
-                           //   program's macOS path (none: a fork child, as its parent's)
+    OP_PROC_SET,           // once, before the program runs: a[0] macOS parent pid, a[1] process group, a[2] its controlling
+                           //   terminal (a dev_t; 0: none); payload the program's macOS path (none: a fork child, as its
+                           //   parent's), NUL, then what OP_PROC_ARGS gives
     OP_PROC_INFO,          // a[0] a macOS pid -> o[0] its parent, o[1] uid, o[2] process group, o[3] start (FILETIME);
                            //   payload its program's path; ret ESRCH (3) if no such process
     OP_TASK_FOR_PID,       // a[0] a macOS pid -> o[0] a send right to its task port (task_for_pid, task_name_for_pid);
@@ -85,6 +87,27 @@ enum {
     OP_FILEPORT_GET,       // a[0] a fileport's name -> o[0] a handle in the caller (or payload: a socket's protocol info made for
                            //   the caller), o[1] kind, o[2] flags, o[3] family | type << 16
 
+    // ---- the process list (ps, top, lsof: loader/procs.c) ----
+    OP_PROC_LIST,          // a[0] a macOS pid (0: every process) -> payload xw_proc[] (none: no such process)
+    OP_PROC_ARGS,          // a[0] a macOS pid -> payload int32 argc, then argv's strings, as its program was started
+                           //   (a fork child: its parent's); ret ESRCH (3)
+    OP_PROC_GROUP,         // a[0] 1 this task is in process group a[1] now / 2 it made a session (setsid: its own
+                           //   group too, no terminal) / 3 its controlling terminal is a[1] (a dev_t; 0: none)
+    OP_FIFO_OPEN,          // a[0], a[1] the FIFO's file (volume, index), a[2] 0 read / 1 write / 2 both, a[3] do not wait
+                           //   -> ret 0 or a Darwin errno; o[0] the caller's handle, o[1] its number, o[2] opens of the other end
+    OP_FIFO_PEER,          // a[0] a FIFO's number, a[1] an end (0 read, 1 write), a[2] opens seen -> ret 1: it is open
+                           //   somewhere, or was opened since
+    OP_FIFO_WRITE,         // a[0] a FIFO's number; payload: bytes (an O_RDWR fd's) -> o[0] how many went in (all or 0: full)
+    OP_LOADAVG,            // -> o[0..2] the load over 1, 5 and 15 minutes, times 2048 (server/procs.c)
+    OP_OSVARIANT,          // kern.osvariant_status: a[0] 1: set it to a[1], once (launchd does, at boot) -> o[0] the value
+    OP_SEM_WAIT_SIGNAL,    // a[0] = semaphore to wait on, a[1] = one to signal first, a[2] = timed: a[3] = sec, a[4] = nsec
+    OP_SHM_KEEP,           // POSIX shared memory lives until shm_unlink: a[0] 1 hold the section of this Windows name (payload) / 0 not
+    OP_WORKINTERVAL,       // a work interval's port: a[0] 0 make one with flags a[1] -> o[0] a send right / 1 that of port a[1]
+                           //   -> o[0] its flags; ret KERN_INVALID_ARGUMENT
+    OP_EVENTLINK,          // event links (mach_eventlink_*): a[0] one end's port, a[1] 1 signal the other end | 2 wait, a[2] the
+                           //   count seen before the wait, a[3] the count to signal (0: one more), a[4] ns to wait (0: for ever),
+                           //   a[5] 1: don't -> ret 0, KERN_OPERATION_TIMED_OUT, _TERMINATED; o[0] this end's count
+
     // ---- mounted file systems (server/vfs.c). ret: 0, or a Darwin errno ----
     OP_MOUNT = 64,         // a[0] flags; payload "fstype\0mount point\0Windows image path\0root\0"
     OP_UNMOUNT,            // payload "mount point\0"
@@ -104,6 +127,15 @@ enum {
     OP_SR_GET,             // -> payload xw_srview[] (none: no shared region yet), o[0] slide
 
 };
+
+// A process in OP_PROC_LIST. Times and memory are Windows's to say, by winpid (common/winproc.h).
+typedef struct {
+    uint32_t winpid, pid, ppid, pgid, sid, uid, ruid;
+    uint32_t tdev;                     // its controlling terminal's dev_t; 0: none
+    uint64_t start;                    // FILETIME
+    uint32_t nthreads, pad;            // its macOS threads that run
+    char comm[40];                     // its program's file name ("": not known yet)
+} xw_proc;
 
 // a file of the cache; mid -1: no file, the mapping's bytes come with the request (dyld's dynamic region)
 typedef struct { int32_t mid; uint32_t nmaps; uint64_t ino; } xw_srfile;

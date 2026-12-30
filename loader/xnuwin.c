@@ -33,6 +33,8 @@ void xnuwin_at_exit(void) {
     extern void bsd_at_exit(void), shreg_dump_syms(void);
     bsd_at_exit();                     // the console as we found it
     shreg_dump_syms();                 // XNUWIN_DUMP_SYMS (debugging)
+    extern volatile LONG fault_data, fault_lazy;
+    if (getenv("XNUWIN_FAULT_STATS")) LOG("faults: %ld first writes to the shared cache's data, %ld first touches of lazy memory\n", fault_data, fault_lazy);
     if (verbose && prof_start) {
         LARGE_INTEGER f; QueryPerformanceFrequency(&f);
         double ms = 1000.0 / (double)f.QuadPart;
@@ -69,6 +71,66 @@ void xnuwin_backtrace(uint64_t pc, uint64_t fp) {
 
 int watch_hit(EXCEPTION_POINTERS *ep);
 void watch_init(void);
+// What the macOS libraries say about a crash themselves: each has a __crash_info section (crashreporter_annotations_t:
+// u64 version, message, signature, backtrace, message2), as a Mac's crash report shows. Swift's fatalError, SwiftUI's
+// "attribute failed to set an initial value: ..." and CFRelease(NULL) are only there.
+void xnuwin_crash_info(void) {
+    extern uint64_t xnuwin_dyld_info_addr;
+    const uint8_t *ai = (const uint8_t *)(uintptr_t)xnuwin_dyld_info_addr;
+    if (!ai || IsBadReadPtr(ai, 16)) return;
+    uint32_t cnt = *(const uint32_t *)(ai + 4);
+    const uint64_t *arr = *(const uint64_t *const *)(ai + 8);
+    if (cnt > 5000 || !arr || IsBadReadPtr(arr, cnt * 24ull)) return;
+    for (uint32_t i = 0; i < cnt; i++) {
+        const uint8_t *h = (const uint8_t *)(uintptr_t)arr[3 * i];
+        if (IsBadReadPtr(h, 32) || *(const uint32_t *)h != 0xfeedfacf) continue;
+        uint32_t nc = *(const uint32_t *)(h + 16), sz = *(const uint32_t *)(h + 20);
+        if (IsBadReadPtr(h + 32, sz)) continue;
+        uint64_t text = 0, at = 0;
+        for (const uint8_t *c = h + 32, *end = c + sz; nc-- && c + 8 <= end; c += *(const uint32_t *)(c + 4)) {
+            if (*(const uint32_t *)(c + 4) < 8) break;
+            if (*(const uint32_t *)c != 0x19) continue;                        // LC_SEGMENT_64
+            if (!strncmp((const char *)c + 8, "__TEXT", 16)) text = *(const uint64_t *)(c + 24);
+            uint32_t ns = *(const uint32_t *)(c + 64);
+            for (uint32_t k = 0; k < ns && c + 72 + 80 * (k + 1) <= end; k++)
+                if (!strncmp((const char *)c + 72 + 80 * k, "__crash_info", 16)) at = *(const uint64_t *)(c + 72 + 80 * k + 32);
+        }
+        if (!at) continue;
+        const uint64_t *n = (const uint64_t *)(uintptr_t)(at + ((uint64_t)(uintptr_t)h - text));
+        if (IsBadReadPtr(n, 40)) continue;
+        for (int k = 1; k <= 4; k += 3) {                                      // message, message2
+            const char *t = (const char *)(uintptr_t)n[k];
+            if (!t || IsBadReadPtr(t, 1) || !*t) continue;
+            const char *path = (const char *)(uintptr_t)arr[3 * i + 1], *b = path && !IsBadReadPtr(path, 1) ? strrchr(path, '/') : NULL;
+            fprintf(stderr, "  %s says: %.600s\n", b ? b + 1 : "?", t);
+        }
+    }
+}
+// Touches of memory that is not there yet (or away for a moment) are answered before Windows looks for a handler: its search
+// takes a lock, and a thread that has to wait for that lock leaves its thread id from the TEB, where macOS keeps TSD slot 9:
+// the wake-up went to nobody, and two threads touching new memory at the same moment could stand still for good.
+// KiUserExceptionDispatcher first calls a pointer of ntdll's own (Wow64PrepareForException), unused in a 64-bit program.
+// Nothing here may touch the TEB, which may hold macOS's TSD.
+static LONG (NTAPI *pNtContinue)(CONTEXT *, BOOLEAN);
+static int early_fault(const EXCEPTION_RECORD *r) {
+    extern int shreg_first_write(uint64_t a), bsd_grow_fault(uint64_t a);
+    if (r->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return 0;
+    uint64_t kind = r->ExceptionInformation[0], a = r->ExceptionInformation[1];
+    return (kind == 1 && shreg_first_write(a)) || mem_fault(a) || bsd_grow_fault(a) || (kind <= 1 && place_fault(a, kind == 1));
+}
+static void WINAPI before_dispatch(EXCEPTION_RECORD *r, CONTEXT *c) { if (early_fault(r)) pNtContinue(c, FALSE); }
+static void hook_dispatch(void) {
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    const uint8_t *k = (const uint8_t *)(uintptr_t)GetProcAddress(nt, "KiUserExceptionDispatcher");
+    pNtContinue = (void *)GetProcAddress(nt, "NtContinue");
+    if (!k || !pNtContinue || k[0] != 0xFC || k[1] != 0x48 || k[2] != 0x8B || k[3] != 0x05 || k[8] != 0x48 || k[9] != 0x85 || k[10] != 0xC0) {   // cld; mov x(%rip),%rax; test %rax,%rax
+        VLOG("KiUserExceptionDispatcher looks different here: faults go through Windows' handlers\n"); return; }
+    int32_t d; memcpy(&d, k + 4, 4);
+    void **at = (void **)(uintptr_t)(k + 8 + d); DWORD old;
+    if (*at || !VirtualProtect(at, 8, PAGE_READWRITE, &old)) return;
+    *at = (void *)(uintptr_t)before_dispatch;
+    VirtualProtect(at, 8, old, &old);
+}
 static LONG CALLBACK veh(PEXCEPTION_POINTERS ep) {
     // first: a first write to a page of the shared cache's data, from any code (shreg.c: "the data"). Nothing here
     // may touch the TEB, which may hold macOS's TSD.
@@ -78,6 +140,13 @@ static LONG CALLBACK veh(PEXCEPTION_POINTERS ep) {
     // a first touch of lazily committed memory (mem.c), likewise
     if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && mem_fault(ep->ExceptionRecord->ExceptionInformation[1]))
         return EXCEPTION_CONTINUE_EXECUTION;
+    // a touch of a shared file mapping's page that the file has got since (bsd.c, map_growing), likewise
+    extern int bsd_grow_fault(uint64_t a);
+    if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && bsd_grow_fault(ep->ExceptionRecord->ExceptionInformation[1]))
+        return EXCEPTION_CONTINUE_EXECUTION;
+    // a touch of memory that is being swapped for shared memory (kern.c, mem.c), likewise
+    if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->ExceptionInformation[0] <= 1 &&
+        place_fault(ep->ExceptionRecord->ExceptionInformation[1], ep->ExceptionRecord->ExceptionInformation[0] == 1)) return EXCEPTION_CONTINUE_EXECUTION;
     if (watch_hit(ep)) return EXCEPTION_CONTINUE_EXECUTION;   // XNUWIN_WATCH_STR (debugging, watch.c)
     swapblk *b = blk();
     if (!b || !b->in_mac) {
@@ -131,6 +200,17 @@ static LONG CALLBACK veh(PEXCEPTION_POINTERS ep) {
                 ep->ExceptionRecord->ExceptionInformation[0] ? "writing" : "reading",
                 (unsigned long long)ep->ExceptionRecord->ExceptionInformation[1]);
     fprintf(stderr, "\n");
+    if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->ExceptionInformation[1] > 0xFFFF) {
+        // the memory around the bad address: a guard, a hole, or a block's end (state 1000 committed, 2000 reserved, 10000 free)
+        uint64_t at = ep->ExceptionRecord->ExceptionInformation[1];
+        MEMORY_BASIC_INFORMATION m;
+        for (int k = -1; k <= 1; k++) {
+            uint64_t q = k < 0 ? (at & ~0xFFFull) - 0x1000 : k == 0 ? at : (at & ~0xFFFull) + 0x1000;
+            if (VirtualQuery((void *)(uintptr_t)q, &m, sizeof m))
+                fprintf(stderr, "  memory %s: 0x%llX+0x%llX state %lx protection %lx, allocation 0x%llX\n", k < 0 ? "before" : k ? "after " : "there ",
+                        (unsigned long long)(uintptr_t)m.BaseAddress, (unsigned long long)m.RegionSize, m.State, m.Protect, (unsigned long long)(uintptr_t)m.AllocationBase);
+        }
+    }
     {                                  // which program (the end of the command line: the macOS path and its arguments)
         const char *cl = GetCommandLineA(), *ep = strstr(cl, "--exec-path");
         const char *show = ep ? ep : (strlen(cl) > 200 ? cl + strlen(cl) - 200 : cl);
@@ -165,6 +245,7 @@ static LONG CALLBACK veh(PEXCEPTION_POINTERS ep) {
             if (ok && len >= 6) { fprintf(stderr, "  crash message: \"%.*s\"\n", len, s); break; }
         }
     }
+    xnuwin_crash_info();
     xnuwin_backtrace(rip, c->Rbp);
     xnuwin_at_exit();
     // the parent sees what XNU would report: death by the matching signal
@@ -250,13 +331,38 @@ static void usage(void) {
     ExitProcess(2);
 }
 
+void tmark(const char *what) {
+    static int on = -1;
+    if (on < 0) on = GetEnvironmentVariableA("XNUWIN_TIMES", NULL, 0) != 0;
+    if (!on) return;
+    FILETIME ft; GetSystemTimePreciseAsFileTime(&ft);
+    uint64_t t = ((uint64_t)ft.dwHighDateTime << 32 | ft.dwLowDateTime) / 10 % 1000000000ull;
+    char s[128]; DWORD n;
+    int k = snprintf(s, sizeof s, "[t] %llu %lu %s\n", (unsigned long long)t, GetCurrentProcessId(), what);
+    WriteFile(GetStdHandle(STD_ERROR_HANDLE), s, (DWORD)k, &n, NULL);
+}
+
 int main(int argc, char **argv) {
     prof_start = prof_now();
+    tmark("main");
     timer_resolution_1ms();            // common/timeres.h
     int i = 1;
     const char *argv0 = NULL, *exec_path = NULL, *sigstate = NULL, *vfs_stdio[3];
-    int nvfs = 0, npty = 0;
+    int nvfs = 0, npty = 0, nfd = 0;
     const char *pty_stdio[3];
+    if (argc > 1) for (int k = 1; k + 1 < argc && argv[k][0] == '-'; k++) {   // --args-from FILE: the rest of the command line (bsd.c, arg_cmdline)
+        if (!strcmp(argv[k], "--root")) { k++; continue; }
+        if (strcmp(argv[k], "--args-from")) continue;
+        char **more = read_envfile(argv[k + 1]);
+        int m = 0;
+        if (more == g_envp_default) DIE("--args-from: cannot read %s\n", argv[k + 1]);
+        while (more[m]) m++;
+        char **all = calloc((size_t)(k + m + 1), sizeof *all);
+        memcpy(all, argv, (size_t)k * sizeof *all); memcpy(all + k, more, (size_t)m * sizeof *all);
+        argv = all; argc = k + m;
+        break;
+    }
+    const char **fd_specs = calloc((size_t)argc + 1, sizeof *fd_specs);
     // the default root: %USERPROFILE%\.macos (tools/install-macos.ps1 makes it), else <xnuwin.exe's folder>\root
     {
         char prof[MAX_PATH], dyld[MAX_PATH + 32], sys[MAX_PATH + 32];
@@ -282,6 +388,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--sig") && i + 1 < argc) sigstate = argv[++i];               // from execve
         else if (!strcmp(argv[i], "--vfs-fd") && i + 1 < argc) { if (nvfs < 3) vfs_stdio[nvfs++] = argv[i + 1]; i++; }   // from execve
         else if (!strcmp(argv[i], "--pty-fd") && i + 1 < argc) { if (npty < 3) pty_stdio[npty++] = argv[i + 1]; i++; }   // from execve
+        else if (!strcmp(argv[i], "--fd") && i + 1 < argc) fd_specs[nfd++] = argv[++i];        // from execve, posix_spawn
         else if (!strcmp(argv[i], "--fork") && i + 1 < argc) fork_section = _strtoui64(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--pid") && i + 1 < argc) { xnuwin_pid = atoi(argv[++i]); xnuwin_pgid = xnuwin_pid; }   // launchd: --pid 1        else usage();
     }
@@ -324,23 +431,31 @@ int main(int argc, char **argv) {
     snprintf(dyld, sizeof dyld, "%s\\usr\\lib\\dyld", root_dir);
     int dyld_on_ntfs = file_exists(dyld);
 
+    tmark("arguments read, addresses held");
     tls_idx = TlsAlloc();
     if (tls_idx >= 64) DIE("TLS index %lu outside TEB TlsSlots\n", tls_idx);
     AddVectoredExceptionHandler(1, veh);
+    hook_dispatch();
     watch_init();
     kern_init();
     if (sigstate) sig_set_exec_state(sigstate);   // execve: our pid etc. (before the server hears from us)
     xnuwin_windows_start = !exec_path && !fork_section;
+    tmark("kern_init");
     swapblk *b = thread_attach(0);     // connects to xnuwin-server
+    tmark("server connected");
     sig_init();
     extern void commpage_init(void);
     extern void bsd_init(const char *root_dir);
     commpage_init();
+    tmark("commpage");
     bsd_init(root_dir);
+    tmark("bsd_init");
     { extern int vfs_exists(const char *); if (!dyld_on_ntfs && !vfs_exists("/usr/lib/dyld")) DIE("no /usr/lib/dyld under the root %s (--root)\n", root_dir); }
     for (int k = 0; k < nvfs; k++) { extern void bsd_stdio_vfs(const char *); bsd_stdio_vfs(vfs_stdio[k]); }
     for (int k = 0; k < npty; k++) { extern void bsd_stdio_pty(const char *); bsd_stdio_pty(pty_stdio[k]); }
+    for (int k = 0; k < nfd; k++) { extern void bsd_exec_fd(const char *); bsd_exec_fd(fd_specs[k]); }
     inject_init(root_dir);             // before anything is mapped (fork children map more later)
+    tmark("inject_init");
 
     if (fork_section) {                // a fork child: the parent's memory has everything dyld built (never returns)
         extern void fork_child_finish(swapblk *);
@@ -419,11 +534,11 @@ int main(int argc, char **argv) {
     snprintf(th_port_s, sizeof th_port_s, "th_port=0x%x", b->thread_port);   // libpthread's main thread port
     char *apple[] = { exec_s, munge_s, entropy_s, th_port_s, NULL };
 
-    {   // who we are, for other processes' proc_info (launchd identifies its callers so)
+    {   // who we are, for the process list (procs.c) and proc_info (launchd identifies its callers so)
         extern DWORD xnuwin_ppid(void);
-        uint64_t pa[2] = { xnuwin_ppid(), (uint64_t)(uint32_t)xnuwin_pgid }, po[4];
-        server_call(b, OP_PROC_SET, pa, 2, mac, (uint32_t)strlen(mac), po, NULL, NULL);
+        procs_announce(b, xnuwin_ppid(), mac, ac, av);
     }
     extern void xnuwin_dyld_boot(swapblk *, const char *, const char *, const char *, int, char **, char **, char **);
+    tmark("to dyld");
     xnuwin_dyld_boot(b, root_dir, exe, mac, ac, av, g_envp, apple);   // never returns
 }
