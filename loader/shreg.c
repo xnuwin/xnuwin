@@ -227,12 +227,15 @@ static group *data_group(uint64_t a) {
         if (groups[k].pg && a >= groups[k].addr && a < groups[k].addr + groups[k].size) return &groups[k];
     return NULL;
 }
+static int eager_data(void) { static int v = -1; if (v < 0) v = getenv("XNUWIN_EAGER_DATA") != NULL; return v; }
+volatile LONG fault_data, fault_lazy;      // first writes and first touches taken as exceptions (XNUWIN_FAULT_STATS)
 int shreg_first_write(uint64_t a) {        // a write fault at a: 1 if it was a first write (now allowed)
     group *g = data_group(a);
     if (!g) return 0;
     uint64_t i = (a - g->addr) >> 12;
     uint8_t s = g->pg[i];
     if (!(s & 2)) return 0;                // not writable for macOS either: a real fault
+    InterlockedIncrement(&fault_data);
     g->pg[i] = s | ARMED;                  // (another thread may have armed it already: no harm)
     return protect(g->addr + (i << 12), 0x1000, win_prot(s & 7, 1));
 }
@@ -468,6 +471,7 @@ static int map_region(uint32_t nfiles, HANDLE parent) {
             if (ReadProcessMemory(parent, g, &pgr, sizeof pgr, &got) && pgr.addr == g->addr && pgr.size == g->size && pgr.pg)
                 ReadProcessMemory(parent, pgr.pg, g->pg, (SIZE_T)npages, &got);
         }
+        if (eager_data()) for (uint64_t j = 0; j < npages; j++) g->pg[j] |= ARMED;
         data_apply(g, 0, npages);
     }
     mapped = 1;
@@ -521,10 +525,37 @@ typedef struct { int32_t fd; uint32_t nmaps, slide; } d_shared_file;
 #pragma pack(pop)
 typedef struct { uint64_t addr, size, file_offset, slide_size, slide_start; uint32_t maxprot, initprot; } d_shared_mapping;
 
+// dyld's slide is random, and on a PC with many programs Windows' own DLLs may lie in the 17 GB the cache spans: launchd
+// then had no libraries at all. The first slide at or under dyld's with nothing in the way of any mapping (a DLL has one
+// address in all processes until Windows starts again, so what is free here is free in the next ones, too).
+static uint64_t free_slide(uint64_t s, uint32_t nmaps, const d_shared_mapping *maps) {
+    for (uint32_t i = 0; i < nmaps;) {
+        uint64_t a = (maps[i].addr + s) & ~(GRAN - 1), end = (maps[i].addr + maps[i].size + s + GRAN - 1) & ~(GRAN - 1), hit = 0;
+        MEMORY_BASIC_INFORMATION mi;
+        for (uint64_t q = a; q < end && !hit && VirtualQuery((void *)(uintptr_t)q, &mi, sizeof mi); q = (uint64_t)(uintptr_t)mi.BaseAddress + mi.RegionSize)
+            if (mi.State != MEM_FREE) hit = (uint64_t)(uintptr_t)mi.AllocationBase;
+        if (!hit) { i++; continue; }
+        uint64_t down = (end - (hit & ~(GRAN - 1)) + GRAN - 1) & ~(GRAN - 1);   // its end goes to where that begins
+        char what[MAX_PATH] = "?";
+        GetModuleFileNameA((HMODULE)(uintptr_t)hit, what, sizeof what);
+        VLOG("shared region: at slide 0x%llx, %s (0x%llx) is in the way\n", (unsigned long long)s, what, (unsigned long long)hit);
+        if (down > s) return ~0ull;
+        s -= down; i = 0;
+    }
+    return s;
+}
+
 static int map_and_slide(uint32_t nfiles, const d_shared_file *files, uint32_t nmaps, const d_shared_mapping *maps) {
     if (mapped) return D_EINVAL;
     if (!nfiles || nfiles > 16 || !nmaps || nmaps > 64) return D_EINVAL;
     uint64_t dslide = files[0].slide, s = dslide & ~(GRAN - 1);  // Windows maps at 64 KB: the kernel picks the slide
+    // Windows loads apphelp.dll into a process whose program file it sees for the first time, and not again: its place must
+    // be kept free, too (each program has a file name of its own, so the first start of each would find no libraries)
+    HMODULE seen = GetModuleHandleA("apphelp.dll"), ah = seen ? NULL : LoadLibraryA("apphelp.dll");
+    uint64_t fit = free_slide(s, nmaps, maps);
+    if (ah) FreeLibrary(ah);
+    if (fit == ~0ull) LOG("shared region: Windows' own DLLs leave no place for it (tried from slide 0x%llx down)\n", (unsigned long long)s);
+    else s = fit;
     VLOG("shared region: dyld's slide 0x%llx, ours 0x%llx\n", (unsigned long long)dslide, (unsigned long long)s);
     uint64_t plen = nfiles * sizeof(xw_srfile) + nmaps * sizeof(xw_srmap);
     uint32_t k = 0;

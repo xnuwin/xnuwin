@@ -26,7 +26,7 @@ if (-not $Yes) {
 
 # the session first: its processes keep files in the root open
 & (Join-Path $PSScriptRoot 'stop-session.ps1') -Keep $Keep -Quiet
-$left = @(Get-Process xnuwin* -ErrorAction SilentlyContinue | Where-Object { $Keep -notcontains $_.Id })
+$left = @(Get-Process | Where-Object { ($_.ProcessName -like 'xnuwin*' -or $_.Path -like '*\out\run\*') -and $Keep -notcontains $_.Id })
 if ($left) { throw "xnuwin processes still run ($(($left | ForEach-Object { "$($_.Name) $($_.Id)" }) -join ', ')): stop them, then run this again" }
 
 $free0 = $drive.Free
