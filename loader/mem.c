@@ -75,6 +75,8 @@ int mem_fault(uint64_t addr) {
         if (a < r->addr) a = r->addr;
         if (e > r->addr + r->size) e = r->addr + r->size;
         ok = commit_reserved(r, a, e);
+        extern volatile LONG fault_lazy;
+        InterlockedIncrement(&fault_lazy);
         if (!ok) {                                         // another thread got there first: is it committed now?
             MEMORY_BASIC_INFORMATION m; SIZE_T got = 0;
             ok = pNtQuery((HANDLE)-1, (PVOID)addr, 0, &m, sizeof m, &got) >= 0 && m.State == MEM_COMMIT && m.Protect != PAGE_NOACCESS;
@@ -92,6 +94,13 @@ void mem_commit_range(uint64_t addr, uint64_t len) {
         uint64_t a = addr > r->addr ? addr : r->addr, e = addr + len < r->addr + r->size ? addr + len : r->addr + r->size;
         commit_reserved(r, a & ~0xFFFull, (e + 0xFFF) & ~0xFFFull);
     }
+    unlock();
+}
+void mem_commit_lazy(uint64_t below) {       // the regions smaller than this, whole (kern.c, draws())
+    if (!pNtAlloc) return;
+    lock();
+    for (int i = 0; i < nregs; i++)
+        if (regs[i].lazy && regs[i].lazy != PAGE_NOACCESS && regs[i].size < below) commit_reserved(&regs[i], regs[i].addr, regs[i].addr + regs[i].size);
     unlock();
 }
 void mem_prepare(uint64_t addr, uint64_t len, int write) {
@@ -120,6 +129,14 @@ void mem_release_all(void) {
         else VirtualFree(m.AllocationBase, 0, MEM_RELEASE);
     }
     nregs = 0;
+}
+
+uint32_t mem_lazy_prot(uint64_t a) {      // the Windows protection of the lazy region at a, 0: none there
+    lock();
+    const mregion *r = lazy_at(a);
+    uint32_t p = r ? r->lazy : 0;
+    unlock();
+    return p;
 }
 
 int mem_snapshot(mregion *out, int max) {
