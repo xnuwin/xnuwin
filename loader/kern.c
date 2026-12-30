@@ -1079,8 +1079,9 @@ swapblk *thread_attach(uint32_t thread_port) {
     b->own_tsd[0] = (uint64_t)b->fallback_pthread;            // pthread_self
     b->own_tsd[1] = (uint64_t)(b->fallback_pthread + 0x100);  // errno pointer (Libc: slot 1 -> &errno)
     b->own_tsd[SLOT_KEEP_SELF] = (uint64_t)teb64();           // ptr-munge token: any per-thread value works
-    if (!thread_port) b->own_tsd[SLOT_PEB] = peb_stand_in();  // main thread (see peb_stand_in)
-    else {                                                    // other threads: a copy to lend (swap_to_mac)
+    static volatile LONG attached;
+    if (!InterlockedExchange(&attached, 1)) b->peb_copy = peb_stand_in();   // the main thread's (see peb_stand_in)
+    else {                                                    // a copy to lend (swap_to_mac)
         b->peb_copy = (uint64_t)VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         if (b->peb_copy) memcpy((void *)b->peb_copy, (void *)teb64()[SLOT_PEB], 0x800);
     }
@@ -1201,7 +1202,7 @@ static void thread_exit_finish(void *arg) {
     TlsSetValue(tls_idx, NULL);
     mem_untrack((uint64_t)b->fallback_pthread);
     VirtualFree(b->fallback_pthread, 0, MEM_RELEASE);
-    if (b->peb_copy) VirtualFree((void *)b->peb_copy, 0, MEM_RELEASE);
+    if (b->peb_copy && b->peb_copy != peb_stand_in()) VirtualFree((void *)b->peb_copy, 0, MEM_RELEASE);
     VirtualFree(b, 0, MEM_RELEASE);
     ExitThread(0);
 }
@@ -1844,11 +1845,13 @@ static void trace_record(swapblk *b, uint32_t cls, uint32_t n, int64_t a1, int64
 
 // TSD slot 12 is libc's localtime() buffer key (__PTK_LIBC_LOCALTIME_KEY) and
 // TEB+0x60, the PEB pointer, which Windows' exception dispatch reads even while
-// the TEB is macOS-shaped. The main thread's macOS slot 12 therefore starts as a
-// private copy of the PEB: dispatch can read it as the PEB (process flags such as
-// ProcessUsingVEH), and localtime() can use its first 56 bytes as its struct tm.
-// (localtime's key destructor would free() it on a secondary thread's exit, so
-// those threads keep the usual NULL; a crash there dies without a report.)
+// the TEB is macOS-shaped. Each thread therefore has a private copy of the PEB, lent
+// to the slot while macOS leaves it empty (swap_to_mac): dispatch can read it as the
+// PEB (process flags such as ProcessUsingVEH), and localtime() can use its first 56
+// bytes as its struct tm. It never gets into the macOS tsd[], the main thread's either:
+// that thread may end too (dispatch_main() in a daemon), and its key destructors would
+// free() the copy (abort) or leave the slot NULL (the next fault kills the process
+// without a report). This is the main thread's copy.
 uint64_t peb_stand_in(void) {
     static unsigned char *copy;
     if (!copy) {
@@ -1952,7 +1955,6 @@ sysret darwin_syscall(int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5
     case SYSCALL_CLASS_MDEP:
         if (n == 3) {                  // thread_fast_set_cthread_self64: new TSD base
             b->mac = (uint64_t *)a1;   // swap_to_mac below loads the slots from there
-            if (!b->is_mac_thread && !b->mac[SLOT_PEB]) b->mac[SLOT_PEB] = peb_stand_in();
             if (!b->mac[3]) b->mac[3] = b->thread_port;    // mach thread self: os_unfair_lock owner ids
             swap_track_mac(b);
 
