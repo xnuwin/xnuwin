@@ -128,13 +128,19 @@ void xnuwin_dyld_boot(swapblk *b, const char *root, const char *exe_win, const c
     // reserves 512 MB at 0x600000000000 that XNU backs page by page, but Windows commits
     // all of it, so each process would cost 512 MB of the commit limit (launchd's ~80 daemons:
     // more than the paging file holds)
-    int ne = 0, na = 0, nano = 0;
-    while (envp[ne]) nano |= !strncmp(envp[ne++], "MallocNanoZone=", 15);
+    int ne = 0, na = 0, nano = 0, ins = 0;
+    // XNUWIN_INSERT=library: as DYLD_INSERT_LIBRARIES, which launchd drops from what it starts (test/sh/objspy.c in Finder)
+    char *own = NULL;
+    for (; envp[ne]; ne++) {
+        nano |= !strncmp(envp[ne], "MallocNanoZone=", 15); ins |= !strncmp(envp[ne], "DYLD_INSERT_LIBRARIES=", 22);
+        if (!strncmp(envp[ne], "XNUWIN_INSERT=", 14)) own = envp[ne] + 14;
+    }
     while (apple[na]) na++;
-    if (!nano) {
-        char **e2 = _alloca(sizeof(char *) * (size_t)(ne + 2));
+    if (!nano || (own && !ins)) {
+        char **e2 = _alloca(sizeof(char *) * (size_t)(ne + 3));
         memcpy(e2, envp, sizeof(char *) * (size_t)ne);
-        e2[ne++] = "MallocNanoZone=0";
+        if (!nano) e2[ne++] = "MallocNanoZone=0";
+        if (own && !ins) { char *v = _alloca(strlen(own) + 23); sprintf(v, "DYLD_INSERT_LIBRARIES=%s", own); e2[ne++] = v; }
         e2[ne] = NULL;
         envp = e2;
     }

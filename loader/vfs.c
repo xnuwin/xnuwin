@@ -25,6 +25,7 @@
 #define O_CREAT 0x200
 #define O_TRUNC 0x400
 #define O_DIRECTORY 0x100000
+#define O_SYMLINK 0x200000
 
 struct vnode {
     volatile LONG refs;
@@ -43,6 +44,7 @@ struct vnode {
 static xw_mounts *mt;
 static char vcwd[LD_PATH];             // the current directory, when it is in a mount
 
+const char *vfs_cwd_at(void) { return vcwd; }   // where it is kept (fdinfo.c reads another process's)
 const char *vfs_cwd(void) { return vcwd[0] ? vcwd : NULL; }
 
 void vfs_init(void) {
@@ -241,12 +243,11 @@ static int ntfs_link_on_way(const char *path, int follow, char *next, size_t n) 
     extern int bsd_shim_links_root(void);
     extern const char *bsd_mid_links(const char *p, char *out, size_t n);
     char pre[LD_PATH], tgt[LD_PATH];
-    if (bsd_shim_links_root()) {      // a root of xnuwin's own links (no Windows symlinks): one rewrite, then the path
-        const char *q = bsd_mid_links(path, pre, sizeof pre);
-        if (q != path) { snprintf(next, n, "%s", q); return 1; }
-        if (follow && !bsd_shim_link(path, tgt, sizeof tgt)) return link_target_next(path, tgt, "", next, n);
-        return 0;
-    }
+    // xnuwin's own links (setup's, and those made with ln -s): one rewrite, then the path
+    const char *q = bsd_mid_links(path, pre, sizeof pre);
+    if (q != path) { snprintf(next, n, "%s", q); return 1; }
+    if (follow && !bsd_shim_link(path, tgt, sizeof tgt)) return link_target_next(path, tgt, "", next, n);
+    if (bsd_shim_links_root()) return 0;   // no Windows symlinks in this root
     DWORD at = ntfs_attr(path);
     if (at != INVALID_FILE_ATTRIBUTES && !(follow && (at & FILE_ATTRIBUTE_REPARSE_POINT))) return 0;
     if (at == INVALID_FILE_ATTRIBUTES) {
@@ -274,14 +275,26 @@ static int ntfs_link_on_way(const char *path, int follow, char *next, size_t n) 
     return 0;
 }
 
+static uint32_t sys_dev(void);
 static int resolve(int64_t dirfd, const char *path, int follow, vres *r) {
     char tmp[LD_PATH], cur[LD_PATH];
     memset(r, 0, sizeof *r);
     const char *a = absolute(dirfd, path, tmp, sizeof tmp);
     if (!a) { snprintf(r->path, sizeof r->path, "%s", path); return 0; }
-    snprintf(cur, sizeof cur, "%s", a);
+    extern int bsd_vol_path(const char *p, char *out, size_t n);
+    if (a[0] == '/' && a[1] == '.' && a[2] == 'v' && bsd_vol_path(a, cur, sizeof cur)) r->redirected = 1;   // by its number
+    else snprintf(cur, sizeof cur, "%s", a);
     for (int hop = 0; hop < 32; hop++) {
         normalize(cur, r->path, sizeof r->path);
+        // /System/Cryptexes/OS and /App are links into Preboot in the system volume: known, so not asked for each time
+        if (sys_dev() && !strncmp(r->path, "/System/Cryptexes/", 18)) {
+            size_t k = !strncmp(r->path + 18, "OS", 2) ? 20 : !strncmp(r->path + 18, "App", 3) ? 21 : 0;
+            if (k && (r->path[k] == '/' || (!r->path[k] && follow))) {
+                snprintf(cur, sizeof cur, "/System/Volumes/Preboot%s", r->path + 7);
+                snprintf(r->path, sizeof r->path, "%s", cur);
+                r->redirected = 1;
+            }
+        }
         const char *rel;
         if (!(r->mid = find_mount(r->path, &rel))) {      // NTFS's (the data volume's folders)
             if (ntfs_link_on_way(r->path, follow, cur, sizeof cur)) { r->redirected = 1; continue; }
@@ -320,9 +333,47 @@ static int resolve(int64_t dirfd, const char *path, int follow, vres *r) {
 }
 
 static d_timespec ns_ts(uint64_t ns) { return (d_timespec){ (int64_t)(ns / 1000000000ull), (int64_t)(ns % 1000000000ull) }; }
+// / and the Data volume are a volume group, as on a Mac: stat gives one device for both, the Data volume's (CarbonCore
+// merges the two and takes a folder on any other device for a mount point), and the system volume's file numbers are
+// marked, so the two never clash. (statfs tells them apart: f_fsid.)
+#define SYS_INO_MARK 0x0fffffff00000000ull
+uint32_t vfs_data_dev(void);
+static uint32_t sys_dev(void) {                          // the system volume's own: 0x2000000 + mount id; 0: none
+    static uint32_t dev;
+    for (int i = 0; !dev && mt && i < mt->count; i++) if (!strcmp(mt->m[i].point, "/")) dev = 0x2000000u + (uint32_t)mt->m[i].id;
+    return dev;
+}
+uint32_t vfs_group_dev(void) { return vfs_data_dev(); }
+// The cryptexes (Safari, the OS's own) are grafts in the Preboot volume on a Mac: files on its device, no mounts of
+// their own. LaunchServices registers no app of theirs otherwise. Their numbers are marked by mount
+#define PREBOOT_DEV 0x1000003u
+#define GRAFT_INO_MARK 0x0eff000000000000ull
+static int is_graft(uint32_t dev) {
+    if (dev >> 24 == 2) for (int i = 0; mt && i < mt->count; i++)
+        if ((uint32_t)mt->m[i].id == (dev & 0xffffff)) return !strncmp(mt->m[i].point, "/System/Volumes/Preboot/Cryptexes/", 34);
+    return 0;
+}
+static uint32_t shown_dev(uint32_t dev) { return dev && dev == sys_dev() ? vfs_group_dev() : is_graft(dev) ? PREBOOT_DEV : dev; }
+static uint64_t shown_ino(uint32_t dev, uint64_t ino) {
+    if (ino >> 32) return ino;
+    return dev && dev == sys_dev() ? (ino > 2 ? ino | SYS_INO_MARK : ino) : is_graft(dev) ? ino | GRAFT_INO_MARK | (uint64_t)(dev & 0xffff) << 32 : ino;
+}
+// The path of a file by its number, on any of these devices. 0, or an errno
+int vfs_path_by_id(uint32_t dev, uint64_t id, char *out, size_t n) {
+    extern int bsd_data_path_from_id(uint64_t ino, char *out, size_t n);
+    if (dev == PREBOOT_DEV) {
+        if (id == 2) { snprintf(out, n, "/System/Volumes/Preboot"); return 0; }
+        if (id >> 48 != GRAFT_INO_MARK >> 48) return bsd_data_path_from_id(id, out, n);
+        return vfs_fsgetpath(0x2000000u + (uint32_t)(id >> 32 & 0xffff), id & 0xffffffffu, out, n) ? D_ENOENT : 0;
+    }
+    if (dev != vfs_group_dev() && dev != sys_dev()) { int r = vfs_fsgetpath(dev, id, out, n); return r < 0 ? D_ENOENT : r; }
+    if (id == 2) { snprintf(out, n, "/"); return 0; }
+    if ((id & SYS_INO_MARK) == SYS_INO_MARK) return vfs_fsgetpath(sys_dev(), id & 0xffffffffu, out, n) ? D_ENOENT : 0;
+    return bsd_data_path_from_id(id, out, n);
+}
 static void to_stat(const xw_vstat *v, d_stat64 *st) {
     memset(st, 0, sizeof *st);
-    st->st_dev = (int32_t)v->dev; st->st_mode = (uint16_t)v->mode; st->st_nlink = (uint16_t)v->nlink; st->st_ino = v->ino;
+    st->st_dev = (int32_t)shown_dev(v->dev); st->st_mode = (uint16_t)v->mode; st->st_nlink = (uint16_t)v->nlink; st->st_ino = shown_ino(v->dev, v->ino);
     st->st_uid = v->uid; st->st_gid = v->gid;
     st->st_atimespec = ns_ts(v->atime_ns); st->st_mtimespec = ns_ts(v->mtime_ns);
     st->st_ctimespec = ns_ts(v->ctime_ns); st->st_birthtimespec = ns_ts(v->btime_ns);
@@ -415,7 +466,7 @@ const uint8_t *vfs_bytes(vnode *vn, uint64_t *size) { *size = vn->view ? vn->st.
 
 static int64_t do_open(int64_t dirfd, const char *path, int flags, char *buf, size_t bufn, int64_t *a_path, int *err, int *handled) {
     vres r;
-    *handled = resolve(dirfd, path, !(flags & O_NOFOLLOW), &r);
+    *handled = resolve(dirfd, path, !(flags & (O_NOFOLLOW | O_SYMLINK)), &r);
     if (!*handled) {                                       // not ours: bsd.c, perhaps with the path rewritten
         if (r.redirected || (vcwd[0] && path[0] != '/')) { snprintf(buf, bufn, "%s", r.path); *a_path = (int64_t)buf; }
         return 0;
@@ -432,9 +483,9 @@ static int64_t do_open(int64_t dirfd, const char *path, int flags, char *buf, si
     if (r.err) { *err = r.err; return -1; }
     if (writes) { *err = r.root ? D_EISDIR : D_EROFS; return -1; }
     int type = (int)(r.st.mode & S_IFMT);
-    if (type == S_IFLNK) { *err = D_ELOOP; return -1; }   // O_NOFOLLOW on a link
+    if (type == S_IFLNK && !(flags & O_SYMLINK)) { *err = D_ELOOP; return -1; }   // O_NOFOLLOW on a link
     if ((flags & O_DIRECTORY) && type != S_IFDIR) { *err = D_ENOTDIR; return -1; }
-    vnode *vn = type == S_IFDIR ? vn_new(r.mid, &r.st, NULL, 0) : vn_open(&r, err);
+    vnode *vn = type == S_IFDIR || type == S_IFLNK ? vn_new(r.mid, &r.st, NULL, 0) : vn_open(&r, err);
     if (!vn) return -1;
     int fd = bsd_fd_install(vn, vn->sec, r.path, flags);
     if (fd < 0) { vfs_release(vn); *err = D_EMFILE; return -1; }
@@ -516,7 +567,7 @@ static int64_t getdirentries(fdent *e, uint8_t *buf, uint64_t n, int64_t *basep)
             const uint8_t *r = dir_entry(vn, e->dir_pos - 2, &name);
             if (!r) break;
             const xw_vstat *v = (const xw_vstat *)r;
-            ino = v->ino; dt = dtype_of(v->mode);
+            ino = shown_ino(0x2000000u + (uint32_t)vn->mid, v->ino); dt = dtype_of(v->mode);
         }
         size_t nl = strlen(name);
         uint16_t reclen = (uint16_t)((8 + 8 + 2 + 2 + 1 + nl + 1 + 7) & ~7);
@@ -536,13 +587,13 @@ static int64_t getdirentries(fdent *e, uint8_t *buf, uint64_t n, int64_t *basep)
     return (int64_t)used;
 }
 
-static int64_t getattrlistbulk(fdent *e, const uint32_t *al, uint8_t *buf, uint64_t n, int *err) {
-    if (!bsd_attrs_supported(al)) { *err = D_EINVAL; return -1; }
+static int64_t getattrlistbulk(fdent *e, const uint32_t *al, uint8_t *buf, uint64_t n, uint64_t opts, int *err) {
+    if (!bsd_attrs_supported(al, opts)) { *err = D_EINVAL; return -1; }
     vnode *vn = e->vn;
     if (!e->dir_pos || !vn->dir) dir_load(vn, e->mac_path);
     uint64_t used = 0;
     int64_t count = 0;
-    bsd_attr_parent(vn->st.ino);                           // ATTR_CMN_PARENTID: this folder
+    bsd_attr_parent(shown_ino(vn->st.dev, vn->st.ino));                           // ATTR_CMN_PARENTID: this folder
     for (;;) {
         const char *name;
         const uint8_t *r = dir_entry(vn, e->dir_pos, &name);
@@ -550,7 +601,7 @@ static int64_t getattrlistbulk(fdent *e, const uint32_t *al, uint8_t *buf, uint6
         d_stat64 st;
         to_stat((const xw_vstat *)r, &st);
         uint8_t ent[1400];
-        uint32_t o = bsd_attr_entry(al, name, &st, ent, sizeof ent);
+        uint32_t o = bsd_attr_entry(al, name, &st, ent, sizeof ent, opts);
         if (o && used + o > n) break;
         if (o) { memcpy(buf + used, ent, o); used += o; count++; }
         e->dir_pos++;
@@ -594,7 +645,9 @@ uint32_t vfs_root_dev(void) {
 // an IOMedia of that BSD name, major and minor for each: CarbonCore finds a volume's disk by them)
 static void dev_name(uint32_t dev, char *out, size_t n) { snprintf(out, n, "/dev/disk%us%u", dev >> 24, dev & 0xffffff); }
 static void fill_root_statfs(uint8_t *s) { char d[32]; dev_name(vfs_root_dev(), d, sizeof d); fill_statfs(s, "apfs", "/", d, 0x5000, vfs_root_dev()); }
+static void fill_preboot_statfs(uint8_t *s);
 static void fill_mount_statfs(uint8_t *s, const char *point, int mid) {
+    if (!strncmp(point, "/System/Volumes/Preboot/Cryptexes/", 34)) { fill_preboot_statfs(s); return; }
     char d[32]; dev_name(0x2000000u + (uint32_t)mid, d, sizeof d);
     fill_statfs(s, "apfs", point, d, 0x1001, 0x2000000u + (uint32_t)mid);
 }
@@ -606,7 +659,6 @@ static void fill_mount_statfs(uint8_t *s, const char *point, int mid) {
 // registers the boot volume, then Preboot by statfs of that path, and aborts when both say one device. Here it
 // is the system volume's empty folder, reported as an empty volume of its own (the registry's disk1s3).
 #define DATA_DEV 0x1000002u
-#define PREBOOT_DEV 0x1000003u
 uint32_t vfs_data_dev(void) { return DATA_DEV; }
 void vfs_fill_data_statfs(uint8_t *s) { fill_statfs(s, "apfs", "/System/Volumes/Data", "/dev/disk1s2", 0x101000, DATA_DEV); }   // MNT_LOCAL | MNT_DONTBROWSE
 static void fill_preboot_statfs(uint8_t *s) { fill_statfs(s, "apfs", "/System/Volumes/Preboot", "/dev/disk1s3", 0x101000, PREBOOT_DEV); }
@@ -703,7 +755,7 @@ int vfs_syscall(uint32_t n, int64_t *a, char *buf, size_t bufn, int64_t *val, in
         if (count < fit) { if (s) vfs_fill_data_statfs(s + 2168 * count); count++; }
         if (count < fit) { if (s) fill_preboot_statfs(s + 2168 * count); count++; }
         for (int i = 0; mt && i < mt->count; i++) {
-            if (!strcmp(mt->m[i].point, "/")) continue;
+            if (!strcmp(mt->m[i].point, "/") || !strncmp(mt->m[i].point, "/System/Volumes/Preboot/Cryptexes/", 34)) continue;
             if (count < fit && s) fill_mount_statfs(s + 2168 * count, mt->m[i].point, mt->m[i].id);
             if (count < fit) count++;
         }
@@ -738,8 +790,9 @@ int vfs_syscall(uint32_t n, int64_t *a, char *buf, size_t bufn, int64_t *val, in
         *val = (int64_t)e->vn->pos;
         return 1;
     }
-    case 339:                                              // fstat64
+    case 339: case 343:                                    // fstat64, fstat64_extended(fd, buf, xsec, xsec_size)
         if (!(e = vfd(a[0]))) return 0;
+        if (n == 343 && a[3]) *(uint64_t *)a[3] = 0;       // no ACL
         to_stat(&e->vn->st, (d_stat64 *)a[1]);
         return 1;
     case 344:                                              // getdirentries64(fd, buf, n, *basep)
@@ -750,13 +803,16 @@ int vfs_syscall(uint32_t n, int64_t *a, char *buf, size_t bufn, int64_t *val, in
     case 461: {                                            // getattrlistbulk(dirfd, alist, buf, size, options)
         if (!(e = vfd(a[0]))) return 0;
         if (e->vn->sec) { *err = D_ENOTDIR; return 1; }
-        int64_t c = getattrlistbulk(e, (const uint32_t *)a[1], (uint8_t *)a[2], (uint64_t)a[3], err);
+        int64_t c = getattrlistbulk(e, (const uint32_t *)a[1], (uint8_t *)a[2], (uint64_t)a[3], (uint64_t)a[4], err);
         if (c >= 0) *val = c;
         return 1;
     }
     case 13:                                               // fchdir
         if (!(e = vfd(a[0]))) { set_vcwd(NULL); return 0; }
         if (e->vn->sec) { *err = D_ENOTDIR; return 1; }
+        // Windows' own current folder goes along, as chdir's: a folder it stays in can't be removed (rm -rf /tmp/x from /)
+        { char point[LD_PATH], wp[LD_PATH];
+          if (!mount_point(e->vn->mid, point, sizeof point)) { bsd_win_path(point, wp, sizeof wp); SetCurrentDirectoryA(wp); } }
         set_vcwd(e->mac_path);
         return 1;
     case 54:                                               // ioctl: FIONREAD
@@ -809,14 +865,16 @@ int vfs_syscall(uint32_t n, int64_t *a, char *buf, size_t bufn, int64_t *val, in
         return 1;
     }
     case 33: case 466: case 338: case 340: case 341: case 342: case 470: case 58: case 473: case 12: case 345:
-    case 136: case 475: case 10: case 137: case 472: case 200: {
-        int at = n == 466 || n == 470 || n == 473 || n == 475 || n == 472;
+    case 136: case 475: case 10: case 137: case 472: case 200:
+    case 15: case 16: case 34: case 138: case 221: case 282: case 364: case 467: case 468: case 524: case 277: case 292: {
+        int at = n == 466 || n == 470 || n == 473 || n == 475 || n == 472 || n == 467 || n == 468 || n == 524;
         int64_t dirfd = at ? a[0] : AT_FDCWD;
         const char *path = (const char *)a[at];
         if (!path) return 0;
         if (at && dyld_cache_probe(dirfd, path)) { *err = D_ENOENT; return 1; }
         int follow = !(n == 340 || n == 342 || n == 58 || n == 473 || (n == 470 && (a[3] & 0x20)) ||
-                       n == 10 || n == 137 || n == 472);
+                       n == 10 || n == 137 || n == 472 || n == 364 || (n == 221 && (a[4] & 1)) || (n == 524 && (a[5] & 1)) ||
+                       (n == 467 && (a[3] & 0x20)) || (n == 468 && (a[4] & 0x20)));
         if (!resolve(dirfd, path, follow, &r)) {
             if (n == 12) set_vcwd(NULL);                   // chdir out of the mounts
             if (r.redirected || (vcwd[0] && path[0] != '/') || (n == 12 && path[0] != '/')) {
@@ -827,6 +885,8 @@ int vfs_syscall(uint32_t n, int64_t *a, char *buf, size_t bufn, int64_t *val, in
             return 0;
         }
         switch (n) {
+        case 277: return 0;
+        case 292:
         case 136: case 475:                                // mkdir: EEXIST before EROFS, as XNU does
             if (!r.err) { *err = D_EEXIST; return 1; }
             if (r.root && r.err == D_ENOENT) {             // write-through: the folder on NTFS
@@ -858,7 +918,7 @@ int vfs_syscall(uint32_t n, int64_t *a, char *buf, size_t bufn, int64_t *val, in
             d_stat64 *st = (d_stat64 *)(n == 470 ? a[2] : a[1]);
             to_stat(&r.st, st);
             uint32_t fv = firm_volume(dirfd, path);
-            if (fv) { st->st_dev = (int32_t)fv; st->st_ino = 2; }  // the Data or Preboot volume's root, as APFS
+            if (fv) { st->st_dev = (int32_t)(fv == DATA_DEV ? vfs_group_dev() : fv); st->st_ino = 2; }  // the Data or Preboot volume's root, as APFS
             return 1;
         }
         case 341: case 342:                                // stat64_extended(path, buf, xsec, xsec_size)
