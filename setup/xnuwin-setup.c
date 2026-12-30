@@ -8,6 +8,7 @@
 //   xnuwin-setup system <update.zip> <root> <tmp>    the system volume from payloadv2, and the data volume
 //   -v: more progress
 #include "setup.h"
+#include "decode.h"
 #include "../server/apfs.h"
 #include <stdlib.h>
 #include <string.h>
@@ -178,24 +179,144 @@ static int tar_start(const WCHAR *archive, const char *member, HANDLE out, HANDL
     *proc = pi.hProcess;
     return 0;
 }
-int tar_wait(HANDLE proc) {
+// ---- the system's zip ----------------------------------------------------------------------------------
+// Read by its own index: 0 done, 1 not a zip, -1 failed. Not tar.exe: that walks from entry to entry, and the zip may have
+// holes (tools that download only what is needed leave the rest out).
+static int pread_all(HANDLE f, uint64_t at, void *buf, uint32_t n) {
+    OVERLAPPED o = { 0 };
+    o.Offset = (DWORD)at; o.OffsetHigh = (DWORD)(at >> 32);
+    DWORD got = 0;
+    return ReadFile(f, buf, n, &got, &o) && got == n ? 0 : -1;
+}
+static int write_all(HANDLE out, const uint8_t *p, uint64_t n) {
+    while (n) {
+        DWORD w = 0;
+        if (!WriteFile(out, p, n > 1u << 20 ? 1u << 20 : (DWORD)n, &w, NULL) || !w) return -1;
+        p += w; n -= w;
+    }
+    return 0;
+}
+static uint32_t rle32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static uint64_t rle64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
+static uint16_t rle16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
+// its index: 0 found, 1 not a zip, -1 failed. Known by its end, as its first bytes may be a hole too
+static int zip_index(HANDLE f, uint64_t *doff, uint64_t *dsize) {
+    LARGE_INTEGER z;
+    uint8_t end[66000], r[56];
+    if (!GetFileSizeEx(f, &z)) return -1;
+    uint64_t len = (uint64_t)z.QuadPart, back = len < sizeof end ? len : sizeof end;
+    if (pread_all(f, len - back, end, (uint32_t)back)) return -1;
+    int64_t e = (int64_t)back - 22;
+    while (e >= 0 && memcmp(end + e, "PK\5\6", 4)) e--;
+    if (e < 0) return 1;
+    *dsize = rle32(end + e + 12); *doff = rle32(end + e + 16);
+    if (e >= 20 && !memcmp(end + e - 20, "PK\6\7", 4)) {                      // zip64: the real numbers are in another record
+        if (pread_all(f, rle64(end + e - 20 + 8), r, 56) || memcmp(r, "PK\6\6", 4)) return -1;
+        *dsize = rle64(r + 40); *doff = rle64(r + 48);
+    }
+    return 0;
+}
+static int zip_entry(HANDLE f, const char *member, uint32_t *method, uint64_t *csize, uint64_t *size, uint64_t *at) {
+    uint64_t doff = 0, dsize = 0;
+    int k = zip_index(f, &doff, &dsize);
+    if (k) return k;
+    uint8_t *dir = dsize < 1u << 30 ? malloc((size_t)dsize) : NULL;
+    int r = -1;
+    if (dir && !pread_all(f, doff, dir, (uint32_t)dsize)) {
+        size_t want = strlen(member);
+        for (uint64_t p = 0; p + 46 <= dsize && !memcmp(dir + p, "PK\1\2", 4);) {
+            const uint8_t *d = dir + p;
+            uint32_t nl = rle16(d + 28), xl = rle16(d + 30);
+            if (p + 46 + nl + xl > dsize) break;
+            if (nl == want && !memcmp(d + 46, member, want)) {
+                *method = rle16(d + 10); *csize = rle32(d + 20); *size = rle32(d + 24); *at = rle32(d + 42);
+                for (const uint8_t *x = d + 46 + nl, *xe = x + xl; x + 4 <= xe; x += 4 + rle16(x + 2)) {
+                    if (rle16(x) != 1) continue;                            // the 64-bit numbers of those that say 0xffffffff
+                    const uint8_t *v = x + 4, *ve = v + rle16(x + 2);
+                    if (*size == 0xFFFFFFFF && v + 8 <= ve) { *size = rle64(v); v += 8; }
+                    if (*csize == 0xFFFFFFFF && v + 8 <= ve) { *csize = rle64(v); v += 8; }
+                    if (*at == 0xFFFFFFFF && v + 8 <= ve) *at = rle64(v);
+                }
+                uint8_t h[30];
+                if (!pread_all(f, *at, h, 30) && !memcmp(h, "PK\3\4", 4)) { *at += 30u + rle16(h + 26) + rle16(h + 28); r = 0; }
+                break;
+            }
+            p += 46 + nl + xl + rle16(d + 32);
+        }
+    }
+    free(dir);
+    return r;
+}
+static int zip_member(const WCHAR *archive, const char *member, HANDLE out) {
+    HANDLE f = CreateFileW(archive, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return -1;
+    uint32_t method = 0; uint64_t cs = 0, n = 0, at = 0;
+    int r = zip_entry(f, member, &method, &cs, &n, &at);
+    if (!r && method == 0) {
+        uint8_t *b = malloc(1 << 20);
+        for (uint64_t o = 0; b && !r && o < n;) {
+            uint32_t k = n - o > 1u << 20 ? 1u << 20 : (uint32_t)(n - o);
+            r = pread_all(f, at + o, b, k) || write_all(out, b, k) ? -1 : 0; o += k;
+        }
+        if (!b) r = -1;
+        free(b);
+    } else if (!r && method == 8 && cs < 1u << 31 && n < 1u << 31) {
+        uint8_t *in = malloc((size_t)cs + 1), *b = malloc((size_t)n + 1);
+        size_t got = 0;
+        r = in && b && !pread_all(f, at, in, (uint32_t)cs) && !inflate_raw(in, (size_t)cs, b, (size_t)n, &got) && got == n ? write_all(out, b, n) : -1;
+        free(in); free(b);
+    } else if (!r) r = -1;
+    CloseHandle(f);
+    return r;
+}
+typedef struct { WCHAR archive[MAX_PATH * 2]; char member[512]; HANDLE out; } zip_job;
+static DWORD WINAPI zip_thread(void *p) {
+    zip_job *j = p;
+    int r = zip_member(j->archive, j->member, j->out);
+    CloseHandle(j->out); free(j);
+    return r ? 1 : 0;
+}
+
+int tar_wait(HANDLE proc) {                                  // tar.exe, or our thread
     WaitForSingleObject(proc, INFINITE);
     DWORD code = 1;
-    GetExitCodeProcess(proc, &code);
+    if (!GetExitCodeProcess(proc, &code)) GetExitCodeThread(proc, &code);
     CloseHandle(proc);
     return code ? -1 : 0;
 }
 int tar_member(const WCHAR *archive, const char *member, HANDLE out) {
+    int z = zip_member(archive, member, out);
+    if (z <= 0) return z;
     HANDLE proc;
     SetHandleInformation(out, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
     int r = tar_start(archive, member, out, &proc);
     SetHandleInformation(out, HANDLE_FLAG_INHERIT, 0);
     return r ? -1 : tar_wait(proc);
 }
+static int is_zip(const WCHAR *archive) {
+    uint64_t o, n;
+    HANDLE f = CreateFileW(archive, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    int r = zip_index(f, &o, &n) == 0;
+    CloseHandle(f);
+    return r;
+}
 HANDLE tar_open(const WCHAR *archive, const char *member, HANDLE *proc) {
-    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    int zip = is_zip(archive);
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, !zip };
     HANDLE rd, wr;
     if (!CreatePipe(&rd, &wr, &sa, 1 << 20)) return NULL;
+    if (zip) {
+        zip_job *j = calloc(1, sizeof *j);
+        if (j) {
+            _snwprintf(j->archive, MAX_PATH * 2 - 1, L"%ls", archive); snprintf(j->member, sizeof j->member, "%s", member); j->out = wr;
+            *proc = CreateThread(NULL, 0, zip_thread, j, 0, NULL);
+            if (*proc) return rd;
+            free(j);
+        }
+        CloseHandle(rd); CloseHandle(wr);
+        return NULL;
+    }
     SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
     int r = tar_start(archive, member, wr, proc);
     CloseHandle(wr);
@@ -205,8 +326,6 @@ HANDLE tar_open(const WCHAR *archive, const char *member, HANDLE *proc) {
 
 // ---- APFS volume -> loose files (the installer's ramdisk) -------------------------------------------
 static uint32_t rbe32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
-static uint32_t rle32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
-static uint64_t rle64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
 
 typedef struct { int files, dirs, links, compressed, unsupported, failed; uint64_t bytes; } counts;
 
@@ -340,9 +459,22 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "dmg") && argc - i == 4 && !strcmp(argv[i + 3], "-")) say_to = stderr;   // stdout is the file
     if (!strcmp(cmd, "dmg") && argc - i == 4) return dmg_extract(full(argv[i + 1]), argv[i + 2], strcmp(argv[i + 3], "-") ? full(argv[i + 3]) : L"-") ? 1 : 0;
     if (!strcmp(cmd, "apfs") && argc - i == 3) return apfs_extract(argv[i + 1], full(argv[i + 2])) ? 1 : 0;
+    if (!strcmp(cmd, "unzip") && argc - i >= 4) {              // each into <dir>, by its own name
+        for (int k = i + 3; k < argc; k++) {
+            WCHAR to[MAX_PATH * 2];
+            const char *n = strrchr(argv[k], '/');
+            _snwprintf(to, MAX_PATH * 2 - 1, L"%ls\\%hs", full(argv[i + 2]), n ? n + 1 : argv[k]);
+            HANDLE o = CreateFileW(to, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+            int r = o == INVALID_HANDLE_VALUE ? -1 : tar_member(full(argv[i + 1]), argv[k], o);
+            if (o != INVALID_HANDLE_VALUE) CloseHandle(o);
+            if (r) { fprintf(stderr, "cannot take %s out of the zip (%lu)\n", argv[k], GetLastError()); return 1; }
+        }
+        return 0;
+    }
     if (!strcmp(cmd, "system") && argc - i == 4) return system_extract(full(argv[i + 1]), full(argv[i + 2]), full(argv[i + 3])) ? 1 : 0;
     fprintf(stderr, "usage: xnuwin-setup [-v] dmg <image.dmg> <suffix> <out, or - for stdout>\n"
                     "       xnuwin-setup [-v] apfs <image> <dir>\n"
+                    "       xnuwin-setup [-v] unzip <update.zip> <dir> <member> ...\n"
                     "       xnuwin-setup [-v] system <update.zip> <root> <tmp>\n");
     return 2;
 }

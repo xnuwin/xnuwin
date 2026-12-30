@@ -15,15 +15,17 @@
 #include <string.h>
 
 // ---- a byte stream over pbzx chunks (from tar pipes or a file), or over a buffer -----------------
+#define AHEAD 16
+typedef struct { uint8_t *in, *out; size_t icap, ocap, c, u; int failed; PTP_WORK work; } chunk;   // read in order, decoded on the thread pool
 typedef struct {
     const WCHAR *zip;                   // payload.NNN members of this archive, in turn
     int next, count;
     HANDLE h, proc;                     // the current source
     uint8_t *buf;                       // decoded chunk
     size_t len, pos, cap;
-    uint8_t *cbuf; size_t ccap;
     uint64_t total;                     // bytes decoded so far
     HANDLE out;                         // each decoded chunk is appended here (the archive), if set
+    chunk *q; int nq, first, used, end; // the chunks being decoded ahead of the reader; end: what the source said (1, -1)
 } pstream;
 
 static int raw_read(HANDLE h, void *p, DWORD n) {
@@ -49,25 +51,57 @@ static int ps_source(pstream *s) {                        // the next payload fi
     return 0;
 }
 
-static int ps_fill(pstream *s) {                          // the next chunk: 0, 1 at the end, -1
+static void grow(uint8_t **b, size_t *cap, size_t n) { if (n > *cap) { free(*b); *b = malloc(n); *cap = *b ? n : 0; } }
+
+static int ps_read(pstream *s, uint8_t **in, size_t *icap, size_t *c, size_t *u) {   // a chunk as it is packed: 0, 1 at the end, -1
     for (;;) {
         uint8_t ch[16];
         if (s->h && !raw_read(s->h, ch, 16)) {
-            uint64_t u = rbe64(ch), c = rbe64(ch + 8);
-            if (u > (1u << 30) || c > (1u << 30)) return -1;
-            if (u > s->cap) { s->cap = u; s->buf = realloc(s->buf, u); }
-            if (c > s->ccap) { s->ccap = c; s->cbuf = realloc(s->cbuf, c); }
-            if (raw_read(s->h, s->cbuf, (DWORD)c)) return -1;
-            if (c == u) memcpy(s->buf, s->cbuf, u);
-            else if (xz_decode(s->cbuf, c, s->buf, u)) { fprintf(stderr, "xnuwin-setup: a payload chunk does not decode\n"); return -1; }
-            s->len = u; s->pos = 0; s->total += u;
-            if (s->out) { DWORD put; if (!WriteFile(s->out, s->buf, (DWORD)u, &put, NULL) || put != u) return -1; }
+            uint64_t un = rbe64(ch), cn = rbe64(ch + 8);
+            if (un > (1u << 30) || cn > (1u << 30)) return -1;
+            grow(in, icap, cn);
+            if (!*in || raw_read(s->h, *in, (DWORD)cn)) return -1;
+            *c = cn; *u = un;
             return 0;
         }
         if (!s->zip) return 1;                            // a single source: done
         int r = ps_source(s);
         if (r) return r;
     }
+}
+static void unpack(chunk *k) {
+    grow(&k->out, &k->ocap, k->u);
+    k->failed = !k->out;
+    if (k->failed) return;
+    if (k->c == k->u) memcpy(k->out, k->in, k->u);
+    else k->failed = xz_decode(k->in, k->c, k->out, k->u) != 0;
+}
+static VOID CALLBACK unpack_work(PTP_CALLBACK_INSTANCE i, PVOID k, PTP_WORK w) { (void)i; (void)w; unpack(k); }
+
+static int ps_fill(pstream *s) {                          // the next chunk: 0, 1 at the end, -1
+    if (!s->q) {                                          // the payload: as many at once as there are processors
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        s->nq = !s->zip ? 1 : si.dwNumberOfProcessors < AHEAD ? (int)si.dwNumberOfProcessors : AHEAD;
+        if (!(s->q = calloc((size_t)s->nq, sizeof *s->q))) return -1;
+    }
+    while (!s->end && s->used < s->nq) {
+        chunk *k = &s->q[(s->first + s->used) % s->nq];
+        if ((s->end = ps_read(s, &k->in, &k->icap, &k->c, &k->u))) break;
+        if (!k->work) k->work = CreateThreadpoolWork(unpack_work, k, NULL);
+        if (k->work) SubmitThreadpoolWork(k->work); else unpack(k);
+        s->used++;
+    }
+    if (!s->used) return s->end;
+    chunk *k = &s->q[s->first];
+    if (k->work) WaitForThreadpoolWorkCallbacks(k->work, FALSE);
+    if (k->failed) { fprintf(stderr, "xnuwin-setup: a payload chunk does not decode\n"); return -1; }
+    uint8_t *b = s->buf; size_t cap = s->cap;             // the reader gets this buffer, the chunk the one just read
+    s->buf = k->out; s->cap = k->ocap; k->out = b; k->ocap = cap;
+    s->len = k->u; s->pos = 0; s->total += k->u;
+    s->first = (s->first + 1) % s->nq; s->used--;
+    if (s->out) { DWORD put; if (!WriteFile(s->out, s->buf, (DWORD)s->len, &put, NULL) || put != s->len) return -1; }
+    return 0;
 }
 static uint64_t ps_offset(const pstream *s) { return s->total - (s->len - s->pos); }
 
@@ -298,7 +332,7 @@ int system_extract(const WCHAR *zip, const WCHAR *root, const WCHAR *tmp) {
     HANDLE out = CreateFileW(aarpart, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
     if (out == INVALID_HANDLE_VALUE) FAIL("cannot create %ls\n", aarpart);
     SAY("system volume: %d payload chunks into one archive\n", nchunks);
-    pstream s = { zip, 0, nchunks, NULL, NULL, NULL, 0, 0, 0, NULL, 0, 0, out };
+    pstream s = { zip, 0, nchunks, NULL, NULL, NULL, 0, 0, 0, 0, out };
     entry e;
     int r, files = 0;
     while (!(r = aa_next(&s, &e))) {
@@ -326,7 +360,7 @@ int system_extract(const WCHAR *zip, const WCHAR *root, const WCHAR *tmp) {
     HANDLE mf = CreateFileW(mp[1], GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     uint8_t hdr[12];
     if (mf == INVALID_HANDLE_VALUE || raw_read(mf, hdr, 12) || memcmp(hdr, "pbzx", 4)) FAIL("fixup.manifest is not pbzx\n");
-    pstream m = { NULL, 0, 0, mf, NULL, NULL, 0, 0, 0, NULL, 0, 0, NULL };
+    pstream m = { NULL, 0, 0, mf, NULL, NULL, 0, 0, 0, 0, NULL };
     int links = 0;
     while (!(r = aa_next(&m, &e))) {
         for (int b = 0; b < e.nblob; b++) if (ps_take(&m, NULL, e.blob[b])) FAIL("fixup.manifest ends early\n");
@@ -399,7 +433,7 @@ int system_extract(const WCHAR *zip, const WCHAR *root, const WCHAR *tmp) {
     // the firmlinks: the data volume's paths (firmlinks_payload: an Apple Archive, uncompressed)
     size_t fl;
     char *fb = slurp(mp[3], &fl);
-    pstream f = { NULL, 0, 0, NULL, NULL, (uint8_t *)fb, fl, 0, 0, NULL, 0, 0, NULL };
+    pstream f = { NULL, 0, 0, NULL, NULL, (uint8_t *)fb, fl, 0, 0, 0, NULL };
     uint32_t nfirm = 0, firm_off = 0;
     while (fb && !(r = aa_next(&f, &e))) {
         for (int b = 0; b < e.nblob; b++) if (ps_take(&f, NULL, e.blob[b])) break;
