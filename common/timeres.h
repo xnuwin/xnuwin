@@ -6,6 +6,16 @@
 #pragma once
 #include <windows.h>
 #include <mmsystem.h>
+#include <stdint.h>
+
+// Now, in microseconds, for deadlines: GetTickCount64 goes in steps of 15.6 ms whatever the resolution, so a wait of 5 ms
+// that looked at it again took 16 (semaphore_timedwait: Core Audio's clients missed their cycles)
+static inline uint64_t now_us(void) {
+    static LARGE_INTEGER f; LARGE_INTEGER t;
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&t);
+    return (uint64_t)(t.QuadPart / f.QuadPart) * 1000000 + (uint64_t)(t.QuadPart % f.QuadPart) * 1000000 / (uint64_t)f.QuadPart;
+}
 
 static inline void timer_resolution_1ms(void) {
     struct { ULONG version, control, state; } pt = { 1, 0x4, 0 };   // PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, off
