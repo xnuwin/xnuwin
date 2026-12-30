@@ -1,0 +1,14 @@
+--- !tapi-tbd
+# Link-time stand-in for Apple's OpenGL.framework: only the names used here; dyld binds them in the real one.
+tbd-version: 4
+targets: [ x86_64-macos ]
+install-name: /System/Library/Frameworks/OpenGL.framework/Versions/A/OpenGL
+exports:
+  - targets: [ x86_64-macos ]
+    symbols: [ _CGLCreateContext, _CGLDestroyContext, _CGLReleaseContext, _CGLGetContextRetainCount, _CGLChoosePixelFormat, _CGLDescribePixelFormat, _CGLDescribeRenderer, _CGLGetSurface,
+               _CGLFlushDrawable, _CGLSetCurrentContext, _glGetString, _glGetError, _glGetIntegerv, _glEnable, _glClear, _glClearColor, _glViewport, _glMatrixMode, _glLoadIdentity, _glRotatef, _glTranslatef,
+               _glBegin, _glEnd, _glVertex3f, _glNormal3f, _glTexCoord2f, _glColor4f, _glLightfv, _glGenTextures, _glBindTexture, _glTexImage2D, _glTexParameteri, _glReadPixels, _glFinish, _glFrustum,
+               _glGenFramebuffers, _glBindFramebuffer, _glGenRenderbuffers, _glBindRenderbuffer, _glRenderbufferStorage, _glFramebufferRenderbuffer, _glCheckFramebufferStatus, _glBufferData, _glGenBuffers, _glBindBuffer,
+               _glVertexPointer, _glNormalPointer, _glTexCoordPointer, _glEnableClientState, _glDrawElements, _glCreateShader, _glShaderSource, _glCompileShader, _glGetShaderiv, _glCreateProgram, _glAttachShader,
+               _glLinkProgram, _glGetProgramiv, _glUseProgram, _glGetUniformLocation, _glUniform4fv, _glUniform1f, _glDrawArrays, _glPushMatrix, _glPopMatrix, _glMapBuffer, _glUnmapBuffer, _glDrawBuffer, _glDepthFunc ]
+...

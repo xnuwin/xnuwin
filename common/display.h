@@ -43,6 +43,8 @@ typedef struct {
     volatile int64_t writes;
     volatile uint32_t ev_head, ev_tail;  // the input ring (free-running counters; slot = counter % XWD_EVQ)
     xwd_event ev[XWD_EVQ];
+    // the screen follows the window's size: `follow` (the producer's: it can), and the size the window has now (the display's)
+    volatile uint32_t follow, want_w, want_h;
 } xwd_header;
 _Static_assert(sizeof(xwd_header) <= XWD_FB_OFFSET, "the header fits before the pixels");
 

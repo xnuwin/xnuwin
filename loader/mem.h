@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include <windows.h>
 #include <stddef.h>
 
 enum { MR_ANON = 1, MR_STACK, MR_CODE };
@@ -15,3 +16,12 @@ int mem_protect_none(uint64_t addr, uint64_t len);   // to no access: committed 
 void mem_untrack(uint64_t addr);
 void mem_release_all(void);            // execve: free the old image's memory (other threads stopped)
 int mem_snapshot(mregion *out, int max);
+// Memory that is freed to be mapped again in its place (kern.c, private memory becoming shared) holds place_lk; every
+// allocation of xnuwin's that takes any free address waits for it, so none lands in the hole.
+extern SRWLOCK place_lk;
+void *place_alloc(void *want, SIZE_T size, DWORD type, DWORD prot);
+void *place_map(HANDLE sec, DWORD access, uint64_t off, SIZE_T size, void *want);
+int place_begin(uint64_t base, uint64_t size);            // that memory is about to be swapped (place_lk held): its slot
+void place_end(int slot);
+int place_fault(uint64_t addr, int write);                // the exception handler: a touch of memory being swapped (1: it is back)
+HANDLE place_thread(LPTHREAD_START_ROUTINE f, void *arg);   // a thread for macOS code (Windows places its stack)
