@@ -1091,9 +1091,9 @@ swapblk *thread_attach(uint32_t thread_port) {
     // pid: set before the first thread after execve; uid (XNUWIN_UID, launchd-lite's daemons: 0) for audit tokens
     char uv[16];
     uint64_t uid = GetEnvironmentVariableA("XNUWIN_UID", uv, sizeof uv) ? (uint64_t)atoi(uv) : 501;
-    uint64_t a[3] = { thread_port, (uint64_t)(uint32_t)xnuwin_pid, 1ull << 32 | uid };
+    uint64_t a[4] = { thread_port, (uint64_t)(uint32_t)xnuwin_pid, 1ull << 32 | uid, GetCurrentThreadId() };
     xw_resp r;
-    if (rpc(b, OP_HELLO, a, 3, NULL, 0, &r, NULL, NULL)) DIE("xnuwin-server refused this thread\n");
+    if (rpc(b, OP_HELLO, a, 4, NULL, 0, &r, NULL, NULL)) DIE("xnuwin-server refused this thread\n");
     // its audit session: one it inherited from a parent started from Windows (XNUWIN_AUDIT "auid:asid") goes to
     // xnuwin-server; otherwise the one xnuwin-server set up (its parent's, or launchd's PSPA_AU_SESSION)
     // A program started from Windows as a user (not root) joins that user's login, when there is one: its audit
@@ -1250,6 +1250,7 @@ static sysret unix_syscall(swapblk *b, uint32_t n, int64_t a1, int64_t a2, int64
     }
     switch (n) {
     case 1: {                          // exit
+        { extern void bsd_exiting(void); bsd_exiting(); }
         extern void watch_flush(void);
         watch_flush();                 // XNUWIN_BREAK: what ran, before it is gone
         xnuwin_at_exit();
@@ -1409,6 +1410,13 @@ static sysret unix_syscall(swapblk *b, uint32_t n, int64_t a1, int64_t a2, int64
         extern void bsd_audit_set(uint32_t auid, uint32_t asid);
         bsd_audit_set((uint32_t)ar.o[1], (uint32_t)ar.o[0]);
         r.val = (int64_t)ar.o[0];
+        break;
+    }
+    case 538: case 539: {              // task_inspect_for_pid / task_read_for_pid(target_task, pid, *task): the task port
+        uint64_t o = 0;
+        int64_t kr = rpc_simple(b, OP_TASK_FOR_PID, (uint64_t)a2, 0, 0, &o);
+        if (a3) *(uint32_t *)a3 = kr ? 0 : (uint32_t)o;
+        if (kr) FAIL((int)kr);
         break;
     }
     case 372:                          // thread_selfid
@@ -1966,6 +1974,7 @@ sysret darwin_syscall(int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5
     if (strace) strace_line(cls, n, a1, a2, a3, a4, r);
     if (trace_h) trace_record(b, cls, n, a1, a2, tr_t0, tr_now_us() - tr_t0, r);
     b->sys_num = 0;
+    if (sig_stopped) sig_park();
     if (sig_deliverable(b)) {          // a signal for this thread: into its handler instead (no return then)
         int64_t args[6] = { a1, a2, a3, a4, a5, a6 };
         sig_at_exit(b, (uint32_t)num, args, r.val, (int)r.err);

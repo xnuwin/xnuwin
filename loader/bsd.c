@@ -103,7 +103,6 @@ static void audit_change(uint32_t auid, uint32_t asid) {
 #define GID (UID ? 20u : 0u)
 
 // ---- fd table ------------------------------------------------------------------------
-#define MAX_FDS 256
 static fdent fds[MAX_FDS];
 static SRWLOCK fd_lock = SRWLOCK_INIT;
 static char root[LD_PATH];
@@ -172,6 +171,9 @@ int bsd_fd_new(int kind, HANDLE h, int flags) {
     int fd = fd_reserve(0);
     if (fd >= 0) { fds[fd].kind = kind; fds[fd].h = h; fds[fd].flags = flags; }
     return fd;
+}
+void bsd_exiting(void) {                                   // the terminals this process has open, as their master hears of it
+    for (int i = 0; i < MAX_FDS; i++) if (fds[i].kind == FD_PTS && fds[i].h) fd_close(&fds[i]);
 }
 void bsd_fd_free(int fd) { fdent *e = fd_get(fd); if (e) fd_close(e); }
 const char *bsd_fd_mac_path(int64_t fd) { fdent *e = fd_get(fd); return e ? e->mac_path : NULL; }
@@ -358,12 +360,22 @@ int bsd_shim_link(const char *mac, char *out, size_t n) {
     return sidecar_read(wp, out, n);
 }
 
+// /dev is an empty folder in the root (and fd in it), made when first asked for: open, stat and cd work on it as on any.
+// What is in it is added to its listing (dev_entry).
+static void dev_folder(void) {
+    static volatile LONG made;
+    char d[LD_PATH + 16];
+    if (InterlockedExchange(&made, 1)) return;
+    snprintf(d, sizeof d, "%s\\dev", root); CreateDirectoryA(d, NULL);
+    strcat(d, "\\fd"); CreateDirectoryA(d, NULL);
+}
 static void win_path(const char *p, char *out, size_t n) {
     char m[LD_PATH];
     if (p[0] == '/' && bsd_data_path(p)) {                 // /System/Volumes/Data/x: /x (and the volume itself: the root)
         p += 20;
         if (!*p) { snprintf(out, n, "%s", root); return; }
     }
+    if (!strncmp(p, "/dev", 4) && (!p[4] || !strcmp(p + 4, "/") || !strcmp(p + 4, "/fd"))) dev_folder();
     if (p[0] == '/' && shim_links_root()) p = mid_links(p, m, sizeof m);
     if (p[0] == '/') snprintf(out, n, "%s%s", root, p);
     else snprintf(out, n, "%s", p);                       // relative, or already a Windows path
@@ -1047,10 +1059,29 @@ static void fd_close(fdent *e) {
     if (e->kind == FD_SOCKET && e - fds > 2) sock_close(e);
     if (e->kind == FD_NECP) { necp_free(e->priv); e->priv = NULL; }
     if (e->kind == FD_KQUEUE) { extern void bsd_kq_release(struct kqueue_s *); bsd_kq_release(e->kq); e->kq = NULL; }
-    if (e->h && e->h != INVALID_HANDLE_VALUE && e - fds > 2) CloseHandle(e->h);
+    if (e->h && e->h != INVALID_HANDLE_VALUE && (e - fds > 2 || e->kind == FD_PTS)) CloseHandle(e->h);
+    if (e->kind == FD_PTS) { extern void pty_slave_closed(const char *); pty_slave_closed(e->mac_path); }
     free(e->path); free(e->mac_path);
     memset(e, 0, sizeof *e);
 }
+
+// ---- /dev's entries: the devices is_special knows, and the ptys there are now ----
+static int is_dev_dir(fdent *e) {
+    const char *p = e->mac_path;
+    return p && !strncmp(p, "/dev", 4) && (!p[4] || !strcmp(p + 4, "/") || !strcmp(p + 4, "/."));
+}
+static const char *dev_entry(int *k, char *out, size_t n) {   // the next one from *k on, or NULL
+    static const char *const dev[] = { "console", "fsevents", "null", "ptmx", "random", "stderr", "stdin", "stdout", "tty", "urandom", "zero" };
+    enum { NDEV = sizeof dev / sizeof *dev };
+    if (*k < NDEV) { snprintf(out, n, "%s", dev[(*k)++]); return out; }
+    for (; *k < NDEV + 128; (*k)++) {
+        char p[32]; int rdev;
+        snprintf(p, sizeof p, "/dev/ttys%03d", *k - NDEV);
+        if (pty_path(p, &rdev) > 0) { snprintf(out, n, "%s", p + 5); (*k)++; return out; }
+    }
+    return NULL;
+}
+#define DEV_POS 0x100000               // dir_pos of the first of them
 
 // ---- getdirentries64 ---------------------------------------------------------------------
 // struct direntry (64-bit inodes): u64 d_ino, u64 d_seekoff, u16 d_reclen, u16 d_namlen, u8 d_type, char d_name[]
@@ -1065,6 +1096,7 @@ static int64_t getdirentries64(fdent *e, uint8_t *buf, uint64_t n, int64_t *base
     HANDLE f = FindFirstFileW(pat, &fd);
     if (f == INVALID_HANDLE_VALUE) return 0;
     uint64_t idx = 0, used = 0;
+    int full = 0;
     do {
         if (idx++ < e->dir_pos) continue;
         char name[1024];
@@ -1073,7 +1105,7 @@ static int64_t getdirentries64(fdent *e, uint8_t *buf, uint64_t n, int64_t *base
         if (lnk) { nl -= 12; name[nl] = 0; }
         else lnk = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && fd.dwReserved0 == IO_REPARSE_TAG_SYMLINK;
         uint16_t reclen = (uint16_t)((8 + 8 + 2 + 2 + 1 + nl + 1 + 7) & ~7);
-        if (used + reclen > n) { idx--; break; }
+        if (used + reclen > n) { idx--; full = 1; break; }
         uint8_t *r = buf + used;
         memset(r, 0, reclen);
         *(uint64_t *)r = idx + 1;                           // fake but stable-enough inode
@@ -1086,6 +1118,20 @@ static int64_t getdirentries64(fdent *e, uint8_t *buf, uint64_t n, int64_t *base
         e->dir_pos = idx;
     } while (FindNextFileW(f, &fd));
     FindClose(f);
+    int k = e->dir_pos >= DEV_POS ? (int)(e->dir_pos - DEV_POS) : 0;
+    for (char name[32]; !full && is_dev_dir(e) && dev_entry(&k, name, sizeof name); ) {
+        uint16_t nl = (uint16_t)strlen(name), reclen = (uint16_t)((21 + nl + 1 + 7) & ~7);
+        if (used + reclen > n) break;
+        uint8_t *r = buf + used;
+        memset(r, 0, reclen);
+        *(uint64_t *)r = DEV_POS + (uint64_t)k;
+        *(uint64_t *)(r + 8) = DEV_POS + (uint64_t)k;
+        *(uint16_t *)(r + 16) = reclen; *(uint16_t *)(r + 18) = nl;
+        r[20] = 2;                                           // DT_CHR
+        memcpy(r + 21, name, nl + 1u);
+        used += reclen;
+        e->dir_pos = DEV_POS + (uint64_t)k;
+    }
     if (basep) *basep = (int64_t)e->dir_pos;
     return (int64_t)used;
 }
@@ -1371,7 +1417,7 @@ static uint32_t attr_entry_opts(const uint32_t *al, const char *name, const char
     if (cmn & A_CMN_NAME) { name_ref = o; o += 8; }
     if (cmn & A_CMN_DEVID) PUT4(st->st_dev);
     if (cmn & A_CMN_FSID) { PUT4(st->st_dev); PUT4(0); }  // fsid_t
-    if (cmn & A_CMN_OBJTYPE) PUT4(lnk ? 5 : is_dir ? 2 : 1);   // VLNK / VDIR / VREG
+    if (cmn & A_CMN_OBJTYPE) PUT4(lnk ? 5 : is_dir ? 2 : (st->st_mode & 0170000) == S_IFCHR ? 4 : 1);   // VLNK / VDIR / VCHR / VREG
     if (cmn & A_CMN_OBJID) { PUT4(st->st_ino); PUT4(0); }        // fsobj_id_t: object number, generation
     if (cmn & A_CMN_OBJPERMANENTID) { PUT4(st->st_ino); PUT4(0); }
     if (cmn & A_CMN_CRTIME) PUTTS(st->st_birthtimespec);
@@ -1459,6 +1505,7 @@ static int64_t getattrlistbulk(fdent *e, const uint32_t *al, uint8_t *buf, uint6
     HANDLE f = FindFirstFileW(pat, &fd);
     if (f == INVALID_HANDLE_VALUE) return 0;
     uint64_t idx = 0, used = 0;
+    int full = 0;
     int64_t count = 0;
     if (al[1] & A_CMN_PARENTID) {                         // every entry's parent: this folder
         d_stat64 ds; int64_t v = 0; int de = 0;
@@ -1494,13 +1541,25 @@ static int64_t getattrlistbulk(fdent *e, const uint32_t *al, uint8_t *buf, uint6
         uint8_t ent[1400];
         uint32_t o = bsd_attr_entry(al, name, &st, ent, sizeof ent);
         if (!o) continue;                                 // name too long for our scratch entry
-        if (used + o > n) { idx--; break; }
+        if (used + o > n) { idx--; full = 1; break; }
         memcpy(buf + used, ent, o);
         used += o;
         count++;
         e->dir_pos = idx;
     } while (FindNextFileW(f, &fd));
     FindClose(f);
+    int k = e->dir_pos >= DEV_POS ? (int)(e->dir_pos - DEV_POS) : 0;
+    for (char name[32]; !full && is_dev_dir(e) && dev_entry(&k, name, sizeof name); ) {
+        char p[48]; d_stat64 st; uint8_t ent[1400];
+        snprintf(p, sizeof p, "/dev/%s", name);
+        if (stat_path_nofollow(p, &st)) continue;
+        uint32_t o = bsd_attr_entry(al, name, &st, ent, sizeof ent);
+        if (!o) continue;
+        if (used + o > n) break;
+        memcpy(buf + used, ent, o);
+        used += o; count++;
+        e->dir_pos = DEV_POS + (uint64_t)k;
+    }
     attr_parent = 0;
     return count;
 }
@@ -1732,6 +1791,13 @@ static int con_canon_byte(uint8_t c, int *eof) {
         sig_raise(c == t->cc[T_VQUIT] ? 3 : D_SIGINT);
         return 0;
     }
+    if ((t->lflag & T_ISIG) && c == t->cc[T_VSUSP]) {      // (seen here only while a program reads the console)
+        extern int sig_kill(int32_t pid, int sig);
+        con_echo_char(c);
+        if (!(t->lflag & T_NOFLSH)) con_line_len = 0;
+        sig_kill(0, 18);                                   // SIGTSTP
+        return 0;
+    }
 add:
     if (con_line_len < sizeof con_line - 1 || c == '\n') {
         con_line[con_line_len++] = c;
@@ -1901,6 +1967,39 @@ static int sysctl_by_name_quiet(const char *name, void *old, size_t *oldlenp) {
     if (!strcmp(name, "hw.memsize")) return sysctl_int(old, oldlenp, (int64_t)ms.ullTotalPhys, 8);
     if (!strcmp(name, "kern.argmax")) return sysctl_int(old, oldlenp, 1048576, 4);
     if (!strcmp(name, "hw.cachelinesize")) return sysctl_int(old, oldlenp, 64, *oldlenp >= 8 ? 8 : 4);
+    if (!strcmp(name, "sysctl.proc_cputype")) return sysctl_int(old, oldlenp, 0x01000007, 4);   // of a pid behind it: all are x86_64
+    if (!strcmp(name, "vm.loadavg")) {                     // struct loadavg: three numbers, and what 1.0 is
+        int32_t v[6] = { 0 };
+        if (old) {
+            uint64_t o[4] = { 0 }; uint8_t *out = NULL; uint32_t outlen = 0;
+            if (*oldlenp < sizeof v) return D_ENOMEM;
+            if (server_call(blk(), OP_LOADAVG, NULL, 0, NULL, 0, o, &out, &outlen)) { free(out); return D_ENOENT; }
+            free(out);
+            for (int i = 0; i < 3; i++) v[i] = (int32_t)o[i];
+            v[4] = 2048;
+            memcpy(old, v, sizeof v);
+        }
+        *oldlenp = sizeof v;
+        return 0;
+    }
+    if (!strcmp(name, "vm.swapusage")) {                   // struct xsw_usage: total, free, used, page size: Windows's page files
+        uint64_t v[4] = { 0, 0, 0, 4096 };
+        if (old) {
+            typedef LONG (NTAPI *query_t)(ULONG, PVOID, ULONG, PULONG);
+            query_t query = (query_t)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQuerySystemInformation");
+            _Alignas(8) uint8_t pf[8192]; ULONG got = 0;
+            if (*oldlenp < sizeof v) return D_ENOMEM;
+            if (query && query(18 /* SystemPageFileInformation */, pf, sizeof pf, &got) >= 0 && got)
+                for (const uint32_t *f = (const uint32_t *)pf;; f = (const uint32_t *)((const uint8_t *)f + f[0])) {
+                    v[0] += (uint64_t)f[1] << 12; v[2] += (uint64_t)f[2] << 12;
+                    if (!f[0]) break;
+                }
+            v[1] = v[0] - v[2];
+            memcpy(old, v, sizeof v);
+        }
+        *oldlenp = sizeof v;
+        return 0;
+    }
     if (!strcmp(name, "sysctl.proc_translated")) return sysctl_int(old, oldlenp, 0, 4);
     if (!strcmp(name, "kern.secure_kernel") || !strcmp(name, "security.mac.amfi.developer_mode_status") ||
         !strcmp(name, "security.mac.lockdown_mode_state"))
@@ -1953,7 +2052,13 @@ static int sysctl_name2mib(const char *name, int *out, size_t *outlen) {
 static int sysctl_mib(const int *mib, unsigned n, void *old, size_t *oldlenp) {
     if (n == 2 && mib[0] == CTL_XNUWIN && mib[1] >= 0 && mib[1] < nknown)
         return sysctl_by_name(known_names[mib[1]], old, oldlenp);
+    if (n == 3 && mib[0] == CTL_XNUWIN && mib[1] >= 0 && mib[1] < nknown && !strcmp(known_names[mib[1]], "sysctl.proc_cputype"))
+        return sysctl_by_name(known_names[mib[1]], old, oldlenp);
+    if (n == 2 && mib[0] == 2 && (mib[1] == 2 || mib[1] == 5))         // CTL_VM: VM_LOADAVG (getloadavg), VM_SWAPUSAGE
+        return sysctl_by_name(mib[1] == 2 ? "vm.loadavg" : "vm.swapusage", old, oldlenp);
     if (n >= 2 && mib[0] == CTL_KERN) {
+        int pr;
+        if (procs_sysctl(mib, n, old, oldlenp, &pr)) return pr;      // KERN_PROC, KERN_PROCARGS2 (procs.c)
         switch (mib[1]) {
         case 59: case 35: {            // KERN_USRSTACK64 / KERN_USRSTACK32: top of the main thread's stack
             uint64_t top, size;
@@ -1968,23 +2073,6 @@ static int sysctl_mib(const int *mib, unsigned n, void *old, size_t *oldlenp) {
         case 21: return sysctl_by_name("kern.boottime", old, oldlenp);   // KERN_BOOTTIME (libtrace, logd)
         case 65: return sysctl_by_name("kern.osversion", old, oldlenp);
         case 18: return sysctl_int(old, oldlenp, 16, 4);       // KERN_NGROUPS
-        case 14: {                                             // KERN_PROC: this process only (struct kinfo_proc)
-            // {KERN_PROC, KERN_PROC_PID, pid}: libc and tools ask about themselves (P_TRACED and such).
-            // Others, and the process list (KERN_PROC_ALL: ps), are not there yet: no entries.
-            enum { KINFO_PROC = 648 };
-            if (n >= 4 && mib[2] == 1 && mib[3] == xnuwin_pid) {
-                if (old) {
-                    if (*oldlenp < KINFO_PROC) return D_ENOMEM;
-                    memset(old, 0, KINFO_PROC);
-                    ((uint8_t *)old)[36] = 2;                  // kp_proc.p_stat = SRUN
-                    memcpy((uint8_t *)old + 40, &xnuwin_pid, 4);   // kp_proc.p_pid
-                }
-                *oldlenp = KINFO_PROC;
-                return 0;
-            }
-            *oldlenp = 0;
-            return 0;
-        }
         }
     }
     if (n == 4 && mib[0] == 0 && mib[1] == 1 && mib[2] == CTL_XNUWIN && mib[3] >= 0 && mib[3] < nknown) {   // sysctl.name
@@ -2000,9 +2088,10 @@ static int sysctl_mib(const int *mib, unsigned n, void *old, size_t *oldlenp) {
         char v[256];
         size_t vl = sizeof v;
         int isstr = !sysctl_by_name_quiet(name, v, &vl) && vl && vl != 4 && vl != 8;
-        int tv = !strcmp(name, "kern.boottime");               // a struct timeval: sysctl(8) prints it as a date
+        const char *tv = !strcmp(name, "kern.boottime") ? "S,timeval" : !strcmp(name, "vm.loadavg") ? "S,loadavg" :
+                         !strcmp(name, "vm.swapusage") ? "S,xsw_usage" : NULL;   // structs sysctl(8) knows how to print
         uint32_t kind = tv ? 5 : isstr ? 3 : probe == 8 ? 4 : 2;   // CTLTYPE_OPAQUE (a struct), _STRING, _QUAD, _INT
-        const char *fmt = tv ? "S,timeval" : isstr ? "A" : probe == 8 ? "Q" : "I";
+        const char *fmt = tv ? tv : isstr ? "A" : probe == 8 ? "Q" : "I";
         size_t need = 4 + strlen(fmt) + 1;
         if (old) {
             if (*oldlenp < need) return D_ENOMEM;
@@ -2427,8 +2516,8 @@ static int do_posix_spawn(int32_t *pidp, const char *path, const uint8_t *ad, ch
             else if (type == 2) { pairs[2 * np] = 200u; pairs[2 * np + 1] = port; np++; }                     // PSPA_AU_SESSION
         }
     }
-    uint64_t args[1] = { pi.dwProcessId }, o[4];
-    server_call(blk(), OP_TASK_INHERIT, args, 1, pairs, (uint32_t)(np * 8), o, NULL, NULL);
+    uint64_t args[2] = { pi.dwProcessId, (flags & PSA_SETSID) != 0 }, o[4];
+    server_call(blk(), OP_TASK_INHERIT, args, 2, pairs, (uint32_t)(np * 8), o, NULL, NULL);
     ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
     if (flags & PSA_SETEXEC) { fds_close_all(); exec_wait_and_exit(pi.hProcess); }   // an execve with these actions
@@ -3084,11 +3173,18 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
     case 79: if (a1 > 0 && a2) ((uint32_t *)a2)[0] = GID; *val = 1; return 1;   // getgroups
     // process groups: this process's own is kept (and passed on by fork and execve); others' are not known
     case 81: *val = xnuwin_pgid; return 1;                 // getpgrp
-    case 151: case 310: *val = (!a1 || (int32_t)a1 == xnuwin_pid) ? xnuwin_pgid : (int32_t)a1; return 1;   // getpgid, getsid
-    case 82:                                               // setpgid(pid, pgid)
-        if (!a1 || (int32_t)a1 == xnuwin_pid) xnuwin_pgid = a2 ? (int32_t)a2 : xnuwin_pid;
+    case 151: case 310: {                                  // getpgid, getsid
+        int32_t of = a1 ? (int32_t)a1 : xnuwin_pid, v = n == 151 && of == xnuwin_pid ? xnuwin_pgid : procs_of(of, n == 310);
+        if (v) *val = v; else if (of == xnuwin_pid) *val = xnuwin_pgid; else *err = 3;   // ESRCH
         return 1;
-    case 147: xnuwin_pgid = xnuwin_pid; *val = xnuwin_pid; return 1;              // setsid
+    }
+    case 82:                                               // setpgid(pid, pgid)
+        if (!a1 || (int32_t)a1 == xnuwin_pid) { xnuwin_pgid = a2 ? (int32_t)a2 : xnuwin_pid; procs_group(1, (uint32_t)xnuwin_pgid); }
+        return 1;
+    case 147:                                              // setsid: a session with no terminal yet
+        xnuwin_pgid = xnuwin_pid; *val = xnuwin_pid;
+        pty_no_ctty(); procs_group(2, 0);
+        return 1;
     // identity: one Windows user underneath; the uid only changes what the process sees (and its audit token
     // for processes it starts). Group changes and the login name are accepted.
     case 23: case 183: case 126: {                         // setuid, seteuid, setreuid(ruid, euid): children inherit it
@@ -3406,12 +3502,14 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
             xnuwin_dyld_info_addr = (uint64_t)a5; xnuwin_dyld_info_size = (uint64_t)a6;
             return 1;
         }
+        if (procs_info(a1, a2, a3, a4, (void *)a5, a6, val, err)) return 1;   // the lists, task and BSD info (procs.c)
+        if (fdinfo(a1, a2, a3, a4, (void *)a5, a6, val, err)) return 1;       // open files (fdinfo.c)
         // PROC_INFO_CALL_PIDINFO (2) about any process, from what xnuwin-server knows of it (OP_PROC_INFO):
-        //   PROC_PIDTBSDINFO (3), PROC_PIDT_SHORTBSDINFO (13), PROC_PIDUNIQIDENTIFIERINFO (17)
+        //   PROC_PIDT_SHORTBSDINFO (13), PROC_PIDUNIQIDENTIFIERINFO (17)
         //   (libdispatch's firehose asks about itself; launchd about every caller), and
         //   PROC_PIDPATHINFO (11, proc_pidpath), PROC_PIDT_BSDINFOWITHUNIQID (18: both, launchd's pid domains)
         //   and PROC_PIDCOALITIONINFO (20: in none here, coalitions are not tracked per process)
-        if (a1 == 2 && (a3 == 3 || a3 == 13 || a3 == 17 || a3 == 11 || a3 == 18 || a3 == 20)) {
+        if (a1 == 2 && (a3 == 13 || a3 == 17 || a3 == 11 || a3 == 18 || a3 == 20)) {
             uint64_t pa[1] = { (uint64_t)(uint32_t)a2 }, po[4] = { 0 };
             uint8_t *path = NULL; uint32_t pathlen = 0;
             int64_t r = server_call(blk(), OP_PROC_INFO, pa, 1, NULL, 0, po, &path, &pathlen);
@@ -3424,14 +3522,14 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
             uint32_t pid = (uint32_t)a2, ppid = (uint32_t)po[0], uid = (uint32_t)po[1], gid = uid ? 20 : 0, pgid = (uint32_t)po[2];
             uint64_t start_us = po[3] > 116444736000000000ull ? (po[3] - 116444736000000000ull) / 10 : 0;
             uint8_t *u = (uint8_t *)a5;
-            uint32_t need = a3 == 3 ? 136 : a3 == 13 ? 64 : a3 == 17 ? 0x38 : a3 == 18 ? 136 + 0x38 : a3 == 20 ? 40 : pathlen + 1;
+            uint32_t need = a3 == 13 ? 64 : a3 == 17 ? 0x38 : a3 == 18 ? 136 + 0x38 : a3 == 20 ? 40 : pathlen + 1;
             if (!u || (uint64_t)a6 < need) { free(path); *err = a3 == 11 ? 63 : 22; return 1; }   // ENAMETOOLONG / EINVAL
             memset(u, 0, need);
             if (a3 == 18) {                // struct proc_bsdinfowithuniqid: proc_bsdinfo, then proc_uniqidentifierinfo
                 *(uint64_t *)(u + 136 + 16) = pid; *(uint64_t *)(u + 136 + 24) = ppid; *(int64_t *)(u + 136 + 32) = 1;
             }
             if (a3 == 20) { free(path); *val = need; return 1; }   // struct proc_pidcoalitioninfo: no coalition ids
-            if (a3 == 3 || a3 == 18) {     // struct proc_bsdinfo
+            if (a3 == 18) {               // struct proc_bsdinfo
                 uint32_t *w = (uint32_t *)u;
                 w[1] = 2;                  // pbi_status SRUN
                 w[3] = pid; w[4] = ppid; w[5] = uid; w[6] = gid; w[7] = uid; w[8] = gid; w[9] = uid; w[10] = gid;
@@ -3554,7 +3652,7 @@ int bsd_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int6
             VLOG("getattrlist %s: errno %d\n", n == 228 ? "(fd)" : (const char *)(at ? a2 : a1), e2);
             *err = e2; return 1;
         }
-        const char *path = n == 228 ? "" : (const char *)(at ? a2 : a1), *slash = strrchr(path, '/');
+        const char *path = n == 228 ? (fd_get(a1) && fd_get(a1)->mac_path ? fd_get(a1)->mac_path : "") : (const char *)(at ? a2 : a1), *slash = strrchr(path, '/');
         const char *name = slash && slash[1] ? slash + 1 : path;
         uint8_t ent[2048];
         int mountpoint = !strcmp(path, "/");
@@ -3884,11 +3982,14 @@ void bsd_import_fds(const fork_fd *in, int n) {
 // view into an existing allocation, so the bytes are read in (a private copy, which
 // is what MAP_PRIVATE asks for anyway). Executable mappings get their syscall stubs
 // exchanged before they become executable.
-typedef struct { uint64_t base, size, off; char *path; } fmap;
-static fmap fmaps[2048];
+static fmap fmaps[MAX_FMAPS];
 static int nfmaps;
 static SRWLOCK fmap_lock = SRWLOCK_INIT;
 
+void bsd_tables(proc_tables *t) {
+    t->fds = (uint64_t)(uintptr_t)fds; t->fmaps = (uint64_t)(uintptr_t)fmaps; t->nfmaps = (uint64_t)(uintptr_t)&nfmaps;
+    t->vcwd = (uint64_t)(uintptr_t)vfs_cwd_at();
+}
 int bsd_export_maps(fork_fmap *out, int max) {
     AcquireSRWLockShared(&fmap_lock);
     int n = nfmaps < max ? nfmaps : max;

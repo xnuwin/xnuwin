@@ -43,6 +43,7 @@ struct vnode {
 static xw_mounts *mt;
 static char vcwd[LD_PATH];             // the current directory, when it is in a mount
 
+const char *vfs_cwd_at(void) { return vcwd; }   // where it is kept (fdinfo.c reads another process's)
 const char *vfs_cwd(void) { return vcwd[0] ? vcwd : NULL; }
 
 void vfs_init(void) {

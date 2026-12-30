@@ -39,6 +39,7 @@ _Static_assert(sizeof(d_stat64) == 144, "struct stat64 is 144 bytes");
 // FD_KQUEUE: kqueue(): its knotes are kq (bsd.c, "kqueue"; h is NUL)
 // FD_SOCKET: a socket (sock.c): h is a Winsock socket, always non-blocking underneath
 // FD_NECP: necp_open's fd (necp.c): priv is its clients (h is NUL)
+#define MAX_FDS 256
 enum { FD_FREE, FD_FILE, FD_DIR, FD_CONSOLE, FD_PIPE, FD_NULL, FD_VFS, FD_SHM, FD_FSEVENTS, FD_PTM, FD_PTS, FD_KQUEUE, FD_SOCKET, FD_NECP };
 typedef struct vnode vnode;
 typedef struct {
@@ -58,6 +59,16 @@ typedef struct {
     struct kqueue_s *kq;               // FD_KQUEUE: its knotes (bsd.c), shared by dup'd fds
     void *priv;                        // FD_NECP: its clients (necp.c), this fd's only
 } fdent;
+#define MAX_FMAPS 2048
+typedef struct { uint64_t base, size, off; char *path; } fmap;   // a mapped file (bsd.c, "file mappings")
+// Where a process keeps what others may read of it (fdinfo.c): addresses in its memory
+typedef struct { uint64_t fds, fmaps, nfmaps, vcwd; } proc_tables;
+struct sockaddr_storage;
+void bsd_tables(proc_tables *t);
+DWORD sig_box_tables(int32_t pid, proc_tables *t);     // of the process with this macOS pid: its Windows pid, or 0
+void sock_addr_out(const struct sockaddr_storage *w, int wlen, uint8_t *m, uint32_t *mlen);   // a Windows address as macOS's
+int fdinfo(int64_t call, int64_t pid, int64_t flavor, int64_t arg, void *buf, int64_t size, int64_t *val, int *err);
+uint32_t fdinfo_count(uint32_t pid);
 typedef struct kqueue_s kqueue_t;
 
 // sock.c: sockets on Winsock
@@ -83,6 +94,9 @@ int pty_ioctl(fdent *e, uint32_t req, int64_t arg, int *err);
 int pty_rdev(fdent *e);
 int pty_path(const char *mac, int *rdev);   // 1: a pty device that exists, -1: one that doesn't, 0: not a pty path
 int pty_readable(fdent *e);
+int pty_ctty_dev(void);                // the controlling terminal: its dev_t, 0 none
+void pty_no_ctty(void);                // setsid: none any more
+int32_t pty_dev_fg(uint32_t dev);      // the foreground process group of the terminal dev, 0 if not known
 HANDLE pty_read_event(fdent *e);
 #define IS_PTY(e) ((e)->kind == FD_PTM || (e)->kind == FD_PTS)
 
@@ -97,6 +111,14 @@ uint32_t bsd_attr_entry(const uint32_t *al, const char *name, const d_stat64 *st
 int bsd_attrs_supported(const uint32_t *al);
 void bsd_attr_parent(uint64_t ino);   // ATTR_CMN_PARENTID for the entries packed next (0: each its own)
 
+// procs.c: other processes (ps, top)
+int procs_sysctl(const int *mib, unsigned n, void *old, size_t *oldlenp, int *r);   // 1: handled
+int procs_info(int64_t call, int64_t pid, int64_t flavor, int64_t arg, void *buf, int64_t size, int64_t *val, int *err);   // 1: handled
+int procs_members(int32_t pgid, int32_t *pids, int max, int *orphaned);   // the group's processes: how many; orphaned:
+                                         // no parent in the session outside the group (no shell would let it go on)
+int32_t procs_of(int32_t pid, int session);   // that process's group (or session); 0: not known
+void procs_group(int what, uint32_t v);   // this process changed its group, session or terminal (OP_PROC_GROUP)
+
 // shreg.c: the shared region (dyld's shared cache)
 int shreg_syscall(uint32_t n, const int64_t *a, int64_t *val, int *err);   // 1: handled
 int shreg_enabled(void);
@@ -104,6 +126,7 @@ int shreg_enabled(void);
 // vfs.c
 void vfs_init(void);
 int vfs_syscall(uint32_t n, int64_t *a, char *buf, size_t bufn, int64_t *val, int *err);   // 1: handled
+const char *vfs_cwd_at(void);
 const char *vfs_cwd(void);             // the current directory when it is in a mount, else NULL
 void vfs_retain(vnode *vn);
 void vfs_release(vnode *vn);

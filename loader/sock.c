@@ -97,7 +97,7 @@ static int addr_in(const uint8_t *m, uint32_t mlen, struct sockaddr_storage *w, 
 }
 
 // A Windows address out to a macOS one (as much as fits in *mlen; *mlen becomes its length)
-static void addr_out(const struct sockaddr_storage *w, int wlen, uint8_t *m, uint32_t *mlen) {
+void sock_addr_out(const struct sockaddr_storage *w, int wlen, uint8_t *m, uint32_t *mlen) {
     if (!m || !mlen) return;
     uint8_t buf[128]; uint32_t n = 0;
     memset(buf, 0, sizeof buf);
@@ -176,7 +176,7 @@ static int64_t sock_recv(fdent *e, WSABUF *b, DWORD nb, int mflags, uint8_t *fro
         int r = from ? WSARecvFrom(sk(e), b, nb, &got, &fl, (struct sockaddr *)&ss, &sl, NULL, NULL)
                      : WSARecv(sk(e), b, nb, &got, &fl, NULL, NULL);
         if (r == 0) {
-            if (from) addr_out(&ss, sl, from, fromlen);
+            if (from) sock_addr_out(&ss, sl, from, fromlen);
             total += got;
             // MSG_WAITALL on a stream: until it is full, or the other end is done
             if (!(mflags & MAC_MSG_WAITALL) || !got || total >= want || e->stype != SOCK_STREAM) return (int64_t)total;
@@ -187,7 +187,7 @@ static int64_t sock_recv(fdent *e, WSABUF *b, DWORD nb, int mflags, uint8_t *fro
             continue;
         }
         int w = WSAGetLastError();
-        if (w == WSAEMSGSIZE) { if (from) addr_out(&ss, sl, from, fromlen); return (int64_t)(total + want); }   // datagram cut: as BSD
+        if (w == WSAEMSGSIZE) { if (from) sock_addr_out(&ss, sl, from, fromlen); return (int64_t)(total + want); }   // datagram cut: as BSD
         if (w == WSAESHUTDOWN || w == WSAEDISCON) return (int64_t)total;
         if (w != WSAEWOULDBLOCK) { if (total) return (int64_t)total; *err = wsa_errno(w); return -1; }
         if (total && !(mflags & MAC_MSG_WAITALL)) return (int64_t)total;
@@ -732,7 +732,7 @@ int sock_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int
             if (c != INVALID_SOCKET) {
                 u_long one = 1; ioctlsocket(c, FIONBIO, &one);
                 SetHandleInformation((HANDLE)c, HANDLE_FLAG_INHERIT, 0);
-                addr_out(&ss, sl, (uint8_t *)a2, (uint32_t *)a3);
+                sock_addr_out(&ss, sl, (uint8_t *)a2, (uint32_t *)a3);
                 int fd = install(c, e->sfam, e->stype, e->flags & O_NONBLOCK, err);   // as BSD: O_NONBLOCK carries over
                 if (fd >= 0) { bsd_fd(fd)->connected = 1; *val = fd; }
                 return 1;
@@ -804,7 +804,7 @@ int sock_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int
             if (n == 32 && w == WSAEINVAL) { ss.ss_family = (ADDRESS_FAMILY)e->sfam; sl = sizeof ss; }   // not bound yet: the family, zeros
             else { *err = wsa_errno(w); return 1; }
         }
-        addr_out(&ss, sl, (uint8_t *)a2, (uint32_t *)a3);
+        sock_addr_out(&ss, sl, (uint8_t *)a2, (uint32_t *)a3);
         return 1;
     }
     case 105:                                              // setsockopt(s, level, name, val, len)

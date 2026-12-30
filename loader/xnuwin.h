@@ -65,6 +65,7 @@ typedef struct swapblk {
     int64_t a5_trace, a6_trace;
     // signals (signal.c)
     uint32_t sigmask;                  // blocked signals (per thread, as on macOS)
+    volatile LONG sig_pending;         // signals for this thread alone (pthread_kill), not yet taken
     uint32_t sig_saved_mask;           // sigsuspend: the mask to restore after the handler
     int sig_use_saved;
     int interrupted;                   // this syscall was cut short by a signal (EINTR, or restart with SA_RESTART)
@@ -231,6 +232,9 @@ static inline uint64_t prof_now(void) { LARGE_INTEGER q; QueryPerformanceCounter
 extern uint64_t prof_start, prof_mmap, prof_patch, prof_fork_copy, prof_mmap_bytes;
 extern int prof_maps;
 
+// procs.c: tells xnuwin-server who this process is, at its start (path NULL: a fork child, its parent's program)
+void procs_announce(swapblk *b, DWORD ppid, const char *path, int argc, char **argv);
+
 // signal.c: POSIX signals. Delivered when a thread leaves a syscall (the gate),
 // through the trampoline libc registered (Apple's _sigtramp), as XNU's sendsig does.
 #define D_EINTR 4
@@ -244,6 +248,10 @@ void sig_init(void);                   // this process's signal mailbox and cons
 void sig_thread_attach(swapblk *b);
 void sig_thread_detach(swapblk *b);
 void sig_raise(int sig);               // a signal for this process, from any thread
+extern volatile LONG sig_stopped;      // the process is stopped (Ctrl-Z, SIGSTOP): each thread waits in sig_park
+void sig_park(void);                   // until SIGCONT, if it is; the threads come here from the gate's exit and from waits
+int sig_job_news(int32_t pid, int options);   // wait4: the status of a child that stopped or went on, not told yet; else 0
+int sig_job_stopped(int32_t pid);      // is that process stopped (ps)
 int sig_syscall(swapblk *b, uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t *val, int *err);
 // at the end of every syscall: deliver a pending signal (does not return if it does)
 void sig_at_exit(swapblk *b, uint32_t num, const int64_t a[6], int64_t val, int err);
