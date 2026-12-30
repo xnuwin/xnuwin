@@ -121,6 +121,31 @@ int sig_thread_suspend(uint32_t port, int resume) {   // resume 2: only whether 
     return r;
 }
 
+// thread_get_state (kern.c), x86_THREAD_STATE64: the thread's registers as Windows has them. Inside a system call that is
+// our own code, on the same macOS stack, further down than what the gate saved of the caller's: a garbage collector that
+// takes the registers and everything from rsp up (JavaScriptCore, of each other thread running scripts) misses nothing.
+// 0, a kern_return_t, or -1 if the port is none of ours.
+int sig_thread_state(uint32_t port, uint64_t out[21]) {
+    int r = -1;
+    AcquireSRWLockShared(&reg_lock);
+    for (int i = 0; i < nthreads; i++) {
+        swapblk *b = threads[i];
+        if (b->thread_port != port || !b->thread) continue;
+        CONTEXT c; c.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+        if (b == blk()) { RtlCaptureContext(&c); r = 0; }
+        else if (SuspendThread(b->thread) == (DWORD)-1) r = 37;                      // KERN_TERMINATED
+        else { r = GetThreadContext(b->thread, &c) ? 0 : 5; ResumeThread(b->thread); }
+        if (!r) {
+            uint64_t v[21] = { c.Rax, c.Rbx, c.Rcx, c.Rdx, c.Rdi, c.Rsi, c.Rbp, c.Rsp, c.R8, c.R9, c.R10, c.R11, c.R12, c.R13, c.R14, c.R15,
+                               c.Rip, c.EFlags, 0x2b, 0, 0 };                        // cs, fs, gs as on XNU
+            memcpy(out, v, sizeof v);
+        }
+        break;
+    }
+    ReleaseSRWLockShared(&reg_lock);
+    return r;
+}
+
 // wake every thread that would take sig: its waits end, its pipe read is
 // cancelled, and one running macOS code is stopped and sent to the handler
 static void wake_threads(int sig) {

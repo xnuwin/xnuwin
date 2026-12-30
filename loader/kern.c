@@ -287,10 +287,23 @@ static int readable_range(const void *p, size_t n) {
     }
     return 1;
 }
-// sandbox_check's arguments (libsystem_sandbox): u64 *result, count, const char *operation,
+// sandbox_check's arguments (libsystem_sandbox): u64 *result, pid, const char *operation,
 // filter type (1: a path, 0xf0: an fd), path or fd, flags, ... *result: 1 denied, 0 allowed.
 // Only "file-write-data" on a path or fd is answered; everything else stays allowed.
+// No operation asks "is this process sandboxed?": yes once it was given a profile (calls 0 and 1; a child has its
+// parent's). An XPC service that asks for a sandbox stops at once when told no (libxpc: "XPC service requested sandbox,
+// but is not sandboxed!": every wallpaper extension). Nothing is enforced: it is what the program is told. About another
+// process (a[1] is the pid asked about): no, as before; WindowServer refuses a sandboxed login window.
+// Only extensions and XPC services are told so: with the sandboxed daemons told too (coreservicesd, trustd, cfprefsd,
+// distnoted, ...) the desktop came up without a window; which of them, and what it then asks for, is not known yet.
+static int sandboxed(void) {
+    static int svc = -1;
+    if (svc < 0) { const char *c = GetCommandLineA(); svc = strstr(c, ".appex/Contents/MacOS/") || strstr(c, ".xpc/Contents/MacOS/"); }
+    char v[4];
+    return svc && GetEnvironmentVariableA("XNUWIN_SANDBOXED", v, sizeof v) > 0;
+}
 static void sip_check(uint64_t *a) {
+    if (readable_mem(a, 0x18) && !a[2] && readable_mem((void *)a[0], 8)) { *(uint64_t *)a[0] = (uint64_t)(a[1] == (uint64_t)xnuwin_pid && sandboxed()); return; }
     if (!readable_mem(a, 0x30) || !readable_mem((void *)a[0], 8) || !readable_mem((void *)a[2], 16) ||
         strcmp((const char *)a[2], "file-write-data")) return;
     extern const char *bsd_fd_mac_path(int64_t fd);
@@ -458,8 +471,26 @@ static int64_t vm_map_anon(uint64_t *addrp, uint64_t size, uint64_t mask, int fl
         int all = 1;
         for (uint64_t q = a; q < end && all;) {
             MEMORY_BASIC_INFORMATION mbi;
-            if (!VirtualQuery((void *)q, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT) all = 0;
+            if (!VirtualQuery((void *)q, &mbi, sizeof mbi) || mbi.State == MEM_FREE) all = 0;
             else q = (uint64_t)mbi.BaseAddress + mbi.RegionSize;
+        }
+        // no access asked for: a guard page. libmalloc's guarded mode, which every process has a small chance of starting
+        // in (MallocProbGuard=1: always), puts them in a region that is still only reserved: that failed (no space), and
+        // the program stopped at its start, now and then (QuickLookUIService: "Failed to mprotect guard page")
+        if (all && !cur_prot) {
+            for (uint64_t q = a; q < end;) {
+                MEMORY_BASIC_INFORMATION mbi;
+                DWORD old;
+                if (!VirtualQuery((void *)q, &mbi, sizeof mbi)) return KERN_NO_SPACE;
+                uint64_t e = (uint64_t)mbi.BaseAddress + mbi.RegionSize;
+                if (e > end) e = end;
+                if (mbi.State == MEM_COMMIT) {                 // used before: zeroed, as fresh memory is once it is opened
+                    if (!VirtualProtect((void *)q, e - q, PAGE_READWRITE, &old) && !VirtualProtect((void *)q, e - q, PAGE_WRITECOPY, &old)) return 2;
+                    memset((void *)q, 0, e - q);
+                }
+                q = e;
+            }
+            return mem_protect_none(a, end - a) ? 2 : KERN_SUCCESS;
         }
         if (all) {
             DWORD old;
@@ -725,6 +756,26 @@ static int local_vm_msg(swapblk *b, const uint8_t *msg, uint32_t send_size, uint
         extern int sig_thread_suspend(uint32_t port, int resume);
         int kr = sig_thread_suspend(h->msgh_remote_port, h->msgh_id == 3606);
         if (kr >= 0) { mig_error_reply(rcv, h->msgh_local_port, h->msgh_id, kr); return 1; }
+    }
+    // thread_get_state (3603) of one of our own threads: x86_THREAD_STATE64 (4), or x86_THREAD_STATE (7: the same behind its
+    // flavor and count). JavaScriptCore asks it of every other thread that runs scripts, and aborts when it fails.
+    if (h->msgh_id == 3603 && (option & MACH_SEND_MSG) && (option & MACH_RCV_MSG) && send_size >= 40 && rcv_size >= 40) {
+        extern int sig_thread_state(uint32_t port, uint64_t out[21]);
+        int flavor = *(const int32_t *)(msg + 32); uint32_t want = *(const uint32_t *)(msg + 36), n = flavor == 7 ? 44 : 42, reply_port = h->msgh_local_port;
+        uint64_t st[21];
+        int kr = sig_thread_state(h->msgh_remote_port, st);
+        if (kr >= 0) {
+            if (!kr && ((flavor != 4 && flavor != 7) || want < n || rcv_size < 40 + 4 * n)) kr = 4;   // KERN_INVALID_ARGUMENT
+            mig_error_reply(rcv, reply_port, 3603, kr);
+            if (!kr) {
+                uint32_t *o = (uint32_t *)(rcv + 36);
+                *o++ = n;
+                if (flavor == 7) { *o++ = 4; *o++ = 42; }
+                memcpy(o, st, sizeof st);
+                ((mach_msg_header_t *)rcv)->msgh_size = 40 + 4 * n;
+            }
+            return 1;
+        }
     }
     // thread_set_exception_ports (3613) on one of our own threads: accepted, as task_set_exception_ports is by the
     // server (exceptions aren't delivered as Mach messages here; signals are). JavaScriptCore registers each thread
@@ -1452,8 +1503,19 @@ static sysret unix_syscall(swapblk *b, uint32_t n, int64_t a1, int64_t a2, int64
         // One exception: SIP. libsystem's rootless_check_trusted asks the Sandbox policy
         // (sandbox_check, call 2) whether "file-write-data" to a file is denied; launchd takes
         // a daemon for a system service only if its plist is (sip_denies_write).
+        if (trace_h && readable_mem((void *)a1, 8)) {      // the trace: policy, call, its first arguments
+            const uint64_t *x = readable_mem((void *)a3, 24) ? (const uint64_t *)a3 : NULL;
+            const char *op = x && a2 == 2 && x[2] && readable_mem((void *)x[2], 24) ? (const char *)x[2] : "";
+            b->tr_dlen = snprintf(b->tr_detail, sizeof b->tr_detail, "%.12s call %lld (%llx, %llx, %llx) %.60s", (const char *)a1, (long long)a2,
+                                  x ? (unsigned long long)x[0] : 0, x ? (unsigned long long)x[1] : 0, x ? (unsigned long long)x[2] : 0, op);
+        }
         if (a1 && !strcmp((const char *)a1, "Sandbox")) {
             if (a2 == 2 && a3) sip_check((uint64_t *)a3);
+            // sandbox_query_approval_policy_for_path asks which consent a file needs: x[8] the buffer, *x[9] its size, then
+            // the answer's length. None here; left as it was, the answer was "one with an empty name", and Quick Look in
+            // Finder said "Preview not permitted".
+            if (a2 == 2 && a3) { const uint64_t *x = (const uint64_t *)a3; if (x[5] == 0x10000001 && x[8] && x[9]) *(uint64_t *)x[9] = 0; }
+            if (a2 == 0 || a2 == 1) SetEnvironmentVariableA("XNUWIN_SANDBOXED", "1");
             // call 4, a process's container path (sandbox_container_path_for_audit_token/pid): nobody has a
             // container. Success would leave the caller's buffer as it was, and dirhelper then takes the daemon
             // for an app with a container and makes its temp folder under that (garbage) path.
@@ -1813,10 +1875,11 @@ static void trace_record(swapblk *b, uint32_t cls, uint32_t n, int64_t a1, int64
     char nb[16];
     if (!name) { snprintf(nb, sizeof nb, "#%u", n); name = nb; }
     char det[512] = "";
-    if (cls == SYSCALL_CLASS_UNIX) {
+    if (cls == SYSCALL_CLASS_UNIX && n == 381 && b->tr_dlen) snprintf(det, sizeof det, "%s", b->tr_detail);
+    else if (cls == SYSCALL_CLASS_UNIX) {
         const char *path = NULL;
         switch (n) {
-        case 5: case 33: case 338: case 340: case 12: case 398: case 381: case 10: case 136: case 137: case 15: case 16:
+        case 5: case 33: case 338: case 340: case 12: case 398: case 10: case 136: case 137: case 15: case 16:
         case 128: case 58: case 59: case 190: case 220: case 34: case 56: case 57:
             path = (const char *)a1; break;
         case 463: case 464: case 466: case 469: case 470: case 472: case 476: case 462:
