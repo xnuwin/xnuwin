@@ -28,6 +28,10 @@ static struct { uint64_t pcs[16]; int n; DWORD tid; uint64_t addr; } hit[8];
 static int brk_mode;
 static volatile LONG bcount[4];
 static uint64_t bcaller[4][4];
+// XNUWIN_BREAK_LOG=n: also the last n hits, each with its registers, what rdi/rsi point at, and 8 callers (frame
+// pointers), as break-<pid>.log's "hit" lines; written every second and at exit (with XNUWIN_WATCH_DIR).
+typedef struct { uint64_t t, rip, r[8], at_di, at_si, pc[8]; uint32_t tid; } bhit;   // r: rdi rsi rdx rcx r8 r9 rax rbx
+static bhit *blog; static LONG blog_n, blog_shown; static volatile LONG blog_i;
 
 // DR0-3 and DR7 from the slots (no Win32 calls: also used from the exception handler)
 static void set_drs(CONTEXT *c) {
@@ -195,6 +199,20 @@ int watch_hit(EXCEPTION_POINTERS *ep) {
     if (brk_mode) {                    // XNUWIN_BREAK: count, keep the first callers ([rsp] at a function's entry)
         LONG n = InterlockedIncrement(&bcount[which]);
         if (n <= 4) bcaller[which][n - 1] = *(uint64_t *)c->Rsp;
+        if (blog) {
+            bhit *h = &blog[(uint32_t)(InterlockedIncrement(&blog_i) - 1) % (uint32_t)blog_n];
+            LARGE_INTEGER q; QueryPerformanceCounter(&q);
+            h->t = (uint64_t)q.QuadPart; h->rip = c->Rip; h->tid = (uint32_t)which;
+            uint64_t v[8] = { c->Rdi, c->Rsi, c->Rdx, c->Rcx, c->R8, c->R9, c->Rax, c->Rbx };
+            memcpy(h->r, v, sizeof v);
+            // (what a register points at: only where it looks like the heap or the stack)
+            h->at_di = c->Rdi > 0x10000000000ull && c->Rdi < 0x7f0000000000ull && !(c->Rdi & 3) ? *(uint64_t *)c->Rdi : 0;
+            h->at_si = c->Rsi > 0x10000000000ull && c->Rsi < 0x7f0000000000ull && !(c->Rsi & 3) ? *(uint64_t *)c->Rsi : 0;
+            uint64_t fp = c->Rbp, lo = c->Rsp; int m = 0;
+            h->pc[m++] = *(uint64_t *)c->Rsp;
+            while (m < 8 && fp >= lo && fp < c->Rsp + (8u << 20) && !(fp & 7)) { h->pc[m++] = ((uint64_t *)fp)[1]; lo = fp + 16; fp = ((uint64_t *)fp)[0]; }
+            while (m < 8) h->pc[m++] = 0;
+        }
         c->Dr6 = 0;
         c->EFlags |= 0x10000;          // RF
         return 1;
@@ -247,7 +265,7 @@ static void brk_name(uint64_t pc, char *out, size_t n) {
 // The report: to stderr, or with XNUWIN_WATCH_DIR to break-<pid>.log there (a daemon's stderr may be /dev/null)
 static LONG seen[4];
 static void brk_out(const char *fmt, ...) {
-    char line[600];
+    char line[2000];
     va_list ap; va_start(ap, fmt); int n = vsnprintf(line, sizeof line, fmt, ap); va_end(ap);
     if (n < 0) return;
     if (n >= (int)sizeof line) n = sizeof line - 1;
@@ -260,7 +278,22 @@ static void brk_out(const char *fmt, ...) {
     }
     LOG("%s", line);
 }
+static void brk_log(void) {
+    if (!blog) return;
+    LONG end = blog_i, i = blog_shown;
+    if (end - i > blog_n) i = end - blog_n;
+    for (; i < end; i++) {
+        bhit *h = &blog[(uint32_t)i % (uint32_t)blog_n];
+        char b[1800]; int n = snprintf(b, sizeof b, "hit %ld bp%u di %llx si %llx dx %llx cx %llx r8 %llx r9 %llx ax %llx bx %llx [di] %llx [si] %llx", (long)i, h->tid,
+            (unsigned long long)h->r[0], (unsigned long long)h->r[1], (unsigned long long)h->r[2], (unsigned long long)h->r[3], (unsigned long long)h->r[4],
+            (unsigned long long)h->r[5], (unsigned long long)h->r[6], (unsigned long long)h->r[7], (unsigned long long)h->at_di, (unsigned long long)h->at_si);
+        for (int k = 0; k < 8 && h->pc[k] && n < 1500; k++) n += snprintf(b + n, sizeof b - n, " %llx", (unsigned long long)h->pc[k]);
+        brk_out("%s\n", b);
+    }
+    blog_shown = end;
+}
 static void brk_report(void) {
+    brk_log();
     for (int i = 0; i < nwatch; i++) {
         LONG c = bcount[i];
         if (c == seen[i]) continue;
@@ -296,6 +329,8 @@ void watch_init(void) {
             nwatch++;
             while (*p == ',' || *p == ' ') p++;
         }
+        char ln[16];
+        if (GetEnvironmentVariableA("XNUWIN_BREAK_LOG", ln, sizeof ln) && atoi(ln) > 0) { blog_n = atoi(ln); blog = calloc((size_t)blog_n, sizeof *blog); }
         brk_mode = 1;
         LOG("break: %d execution breakpoints\n", nwatch);
         CreateThread(NULL, 0, breaker, NULL, 0, NULL);

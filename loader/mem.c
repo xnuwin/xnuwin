@@ -7,6 +7,32 @@
 #include "xnuwin.h"
 #include "mem.h"
 
+SRWLOCK place_lk = SRWLOCK_INIT;
+void *place_alloc(void *want, SIZE_T size, DWORD type, DWORD prot) {
+    AcquireSRWLockShared(&place_lk);
+    void *p = VirtualAlloc(want, size, type, prot);
+    DWORD e = GetLastError();
+    ReleaseSRWLockShared(&place_lk);
+    SetLastError(e);
+    return p;
+}
+HANDLE place_thread(LPTHREAD_START_ROUTINE f, void *arg) {
+    AcquireSRWLockShared(&place_lk);
+    HANDLE h = CreateThread(NULL, 64 * 1024, f, arg, 0, NULL);
+    DWORD e = GetLastError();
+    ReleaseSRWLockShared(&place_lk);
+    SetLastError(e);
+    return h;
+}
+void *place_map(HANDLE sec, DWORD access, uint64_t off, SIZE_T size, void *want) {
+    AcquireSRWLockShared(&place_lk);
+    void *p = MapViewOfFileEx(sec, access, (DWORD)(off >> 32), (DWORD)off, size, want);
+    DWORD e = GetLastError();
+    ReleaseSRWLockShared(&place_lk);
+    SetLastError(e);
+    return p;
+}
+
 static mregion regs[MEM_MAX_REGIONS];
 static int nregs;
 // A spinlock, not an SRW lock: mem_fault takes it in the exception handler, maybe with macOS's TSD in the TEB, and a
@@ -65,6 +91,34 @@ static int commit_reserved(const mregion *r, uint64_t a, uint64_t e) {
     }
     return any;
 }
+// Threads that touch memory while it is swapped fault, for some microseconds: they wait here and go on. Without locks:
+// the handler may run with macOS's TSD in the TEB. The last 16 swaps are kept, as one may be over before its fault is looked at.
+static struct { volatile uint64_t base, end; volatile LONG busy; } swaps[16];
+static int swap_next;
+int place_begin(uint64_t base, uint64_t size) {
+    int i = swap_next++ & 15;
+    swaps[i].end = 0;
+    MemoryBarrier();
+    swaps[i].base = base; swaps[i].busy = 1;
+    MemoryBarrier();
+    swaps[i].end = base + size;
+    return i;
+}
+void place_end(int i) { MemoryBarrier(); swaps[i].busy = 0; }
+int place_fault(uint64_t addr, int write) {
+    if (!pNtQuery) return 0;
+    int hit = 0;
+    for (int i = 0; i < 16; i++) {
+        if (addr < swaps[i].base || addr >= swaps[i].end) continue;
+        hit = 1;
+        while (swaps[i].busy && addr >= swaps[i].base && addr < swaps[i].end) YieldProcessor();
+    }
+    if (!hit) return 0;
+    MEMORY_BASIC_INFORMATION m; SIZE_T got = 0;
+    if (pNtQuery((HANDLE)-1, (PVOID)addr, 0, &m, sizeof m, &got) < 0 || m.State != MEM_COMMIT) return 0;
+    DWORD w = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;   // a real fault stays one
+    return (m.Protect & (write ? w : w | PAGE_READONLY | PAGE_EXECUTE_READ)) && !(m.Protect & PAGE_GUARD);
+}
 int mem_fault(uint64_t addr) {
     if (!pNtAlloc) return 0;
     lock();
@@ -75,6 +129,8 @@ int mem_fault(uint64_t addr) {
         if (a < r->addr) a = r->addr;
         if (e > r->addr + r->size) e = r->addr + r->size;
         ok = commit_reserved(r, a, e);
+        extern volatile LONG fault_lazy;
+        InterlockedIncrement(&fault_lazy);
         if (!ok) {                                         // another thread got there first: is it committed now?
             MEMORY_BASIC_INFORMATION m; SIZE_T got = 0;
             ok = pNtQuery((HANDLE)-1, (PVOID)addr, 0, &m, sizeof m, &got) >= 0 && m.State == MEM_COMMIT && m.Protect != PAGE_NOACCESS;
@@ -92,6 +148,13 @@ void mem_commit_range(uint64_t addr, uint64_t len) {
         uint64_t a = addr > r->addr ? addr : r->addr, e = addr + len < r->addr + r->size ? addr + len : r->addr + r->size;
         commit_reserved(r, a & ~0xFFFull, (e + 0xFFF) & ~0xFFFull);
     }
+    unlock();
+}
+void mem_commit_lazy(uint64_t below) {       // the regions smaller than this, whole (kern.c, draws())
+    if (!pNtAlloc) return;
+    lock();
+    for (int i = 0; i < nregs; i++)
+        if (regs[i].lazy && regs[i].lazy != PAGE_NOACCESS && regs[i].size < below) commit_reserved(&regs[i], regs[i].addr, regs[i].addr + regs[i].size);
     unlock();
 }
 void mem_prepare(uint64_t addr, uint64_t len, int write) {
@@ -120,6 +183,14 @@ void mem_release_all(void) {
         else VirtualFree(m.AllocationBase, 0, MEM_RELEASE);
     }
     nregs = 0;
+}
+
+uint32_t mem_lazy_prot(uint64_t a) {      // the Windows protection of the lazy region at a, 0: none there
+    lock();
+    const mregion *r = lazy_at(a);
+    uint32_t p = r ? r->lazy : 0;
+    unlock();
+    return p;
 }
 
 int mem_snapshot(mregion *out, int max) {
