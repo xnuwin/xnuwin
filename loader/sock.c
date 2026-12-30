@@ -45,6 +45,7 @@ static BOOL CALLBACK wsa_start(PINIT_ONCE o, PVOID p, PVOID *c) {
     return WSAStartup(MAKEWORD(2, 2), &d) == 0;
 }
 static void wsa_init(void) { InitOnceExecuteOnce(&wsa_once, wsa_start, NULL, NULL); }
+void sock_init(void) { wsa_init(); }                       // an fd that came from another process (fork, execve)
 
 static int wsa_errno(int w) {
     if (w >= 10004 && w <= 10071) return w - 10000;        // WSAEINTR .. WSAEREMOTE: BSD's numbers
@@ -486,7 +487,10 @@ static int iov_bufs(const uint8_t *m, WSABUF *b, DWORD *nb, int *err) {
 #define MAC_SCM_RIGHTS 1
 #define MAC_MSG_CTRUNC 0x20
 #pragma pack(push, 1)
-typedef struct { uint32_t kind, flags; uint64_t handle; uint32_t infolen; } fdrec;
+typedef struct { uint32_t kind, flags; uint64_t handle; uint32_t infolen; } fdrec;   // then a socket's info or a file's place (bsd_fd_give)
+extern uint32_t bsd_fd_give(const fdent *e, uint8_t *buf, uint32_t n);
+extern int bsd_fd_take(int kind, HANDLE h, int flags, const uint8_t *got, uint32_t n);
+#define GIVE_MAX 4096
 #pragma pack(pop)
 
 static DWORD peer_pid(fdent *e) {
@@ -509,7 +513,7 @@ static int xfer_all(fdent *e, int wr, void *p, uint32_t n) {
 static int send_fds(fdent *e, const int32_t *fds, int n, int *err) {
     DWORD pid = peer_pid(e);
     if (!pid) { VLOG("SCM_RIGHTS: no process at the other end (a socketpair's?)\n"); *err = D_EOPNOTSUPP; return -1; }
-    size_t cap = 12 + (size_t)n * (sizeof(fdrec) + sizeof(WSAPROTOCOL_INFOW));
+    size_t cap = 12 + (size_t)n * (sizeof(fdrec) + GIVE_MAX);
     uint8_t *rec = malloc(cap), *p = rec + 12;
     memcpy(rec, FD_MAGIC, 8); *(uint32_t *)(rec + 8) = (uint32_t)n;
     HANDLE proc = NULL;
@@ -523,12 +527,13 @@ static int send_fds(fdent *e, const int32_t *fds, int n, int *err) {
             if (WSADuplicateSocketW(sk(f), pid, &info)) { *err = last_errno(); ok = 0; break; }
             r.infolen = sizeof info;
             memcpy(p, &r, sizeof r); memcpy(p + sizeof r, &info, sizeof info); p += sizeof r + sizeof info;
-        } else if (f->kind == FD_FILE || f->kind == FD_PIPE || f->kind == FD_NULL || f->kind == FD_CONSOLE) {
+        } else if (f->kind == FD_FILE || f->kind == FD_DIR || f->kind == FD_VFS || f->kind == FD_PIPE || f->kind == FD_NULL || f->kind == FD_CONSOLE) {
             HANDLE th = NULL;
             if (!proc) proc = OpenProcess(PROCESS_DUP_HANDLE, FALSE, pid);
-            if (!proc || !DuplicateHandle(GetCurrentProcess(), f->h, proc, &th, 0, FALSE, DUPLICATE_SAME_ACCESS)) { *err = D_EACCES; ok = 0; break; }
+            if (!proc || (f->h && !DuplicateHandle(GetCurrentProcess(), f->h, proc, &th, 0, FALSE, DUPLICATE_SAME_ACCESS))) { *err = D_EACCES; ok = 0; break; }
             r.handle = (uint64_t)(uintptr_t)th;
-            memcpy(p, &r, sizeof r); p += sizeof r;
+            r.infolen = bsd_fd_give(f, p + sizeof r, GIVE_MAX);
+            memcpy(p, &r, sizeof r); p += sizeof r + r.infolen;
         } else { VLOG("SCM_RIGHTS: fd %d of kind %d can't be passed yet\n", fds[i], f->kind); *err = D_EOPNOTSUPP; ok = 0; }
     }
     if (proc) CloseHandle(proc);
@@ -557,7 +562,11 @@ static int take_fds(fdent *e, int mflags, uint8_t *ctl, uint32_t *ctllen, int32_
         fdrec r;
         if (!xfer_all(e, 0, &r, sizeof r)) { *err = 5; return -1; }
         int fd = -1;
-        if (r.infolen) {
+        if (r.kind != FD_SOCKET) {
+            uint8_t give[GIVE_MAX];
+            if (r.infolen > sizeof give || (r.infolen && !xfer_all(e, 0, give, r.infolen))) { *err = 5; return -1; }
+            if ((fd = bsd_fd_take((int)r.kind, (HANDLE)(uintptr_t)r.handle, (int)r.flags, give, r.infolen)) < 0 && r.handle && r.kind != FD_VFS) CloseHandle((HANDLE)(uintptr_t)r.handle);
+        } else {
             WSAPROTOCOL_INFOW info;
             if (r.infolen != sizeof info || !xfer_all(e, 0, &info, sizeof info)) { *err = 5; return -1; }
             SOCKET s = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &info, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
@@ -567,7 +576,7 @@ static int take_fds(fdent *e, int mflags, uint8_t *ctl, uint32_t *ctllen, int32_
                 fd = install(s, info.iAddressFamily, info.iSocketType, (int)r.flags, &e2);
                 if (fd >= 0) bsd_fd(fd)->connected = 1;
             }
-        } else if ((fd = bsd_fd_new((int)r.kind, (HANDLE)(uintptr_t)r.handle, (int)r.flags)) < 0) CloseHandle((HANDLE)(uintptr_t)r.handle);
+        }
         if (fd >= 0) got[k++] = fd;
     }
     uint32_t need = 12 + 4 * k;
@@ -616,6 +625,8 @@ int sock_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int
         if (!f) { *err = D_EBADF; return 1; }
         uint64_t a[4] = { 0, (uint64_t)f->kind, (uint64_t)(uint32_t)f->flags, (uint64_t)(uint32_t)(f->sfam | f->stype << 16) }, o[4] = { 0 };
         WSAPROTOCOL_INFOW info;
+        uint8_t give[GIVE_MAX];
+        const void *pay = &info;
         uint32_t plen = 0;
         if (f->kind == FD_SOCKET) {
             ULONG spid = 0;
@@ -624,10 +635,11 @@ int sock_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int
                 *err = D_EINVAL; return 1;
             }
             plen = sizeof info;
-        } else if (f->kind == FD_FILE || f->kind == FD_DIR || f->kind == FD_PIPE || f->kind == FD_NULL || f->kind == FD_CONSOLE) {
+        } else if (f->kind == FD_FILE || f->kind == FD_DIR || f->kind == FD_VFS || f->kind == FD_PIPE || f->kind == FD_NULL || f->kind == FD_CONSOLE) {
             a[0] = (uint64_t)(uintptr_t)f->h;
+            if ((plen = bsd_fd_give(f, give, sizeof give))) { pay = give; a[3] = ~0u; }
         } else { VLOG("fileport_makeport: fd %lld of kind %d can't be passed yet\n", (long long)a1, f->kind); *err = D_EOPNOTSUPP; return 1; }
-        if (server_call(blk(), OP_FILEPORT_NEW, a, 4, plen ? &info : NULL, plen, o, NULL, NULL)) { *err = D_EINVAL; return 1; }
+        if (server_call(blk(), OP_FILEPORT_NEW, a, 4, plen ? pay : NULL, plen, o, NULL, NULL)) { *err = D_EINVAL; return 1; }
         if (a2) *(uint32_t *)a2 = (uint32_t)o[0];
         *val = 0;
         return 1;
@@ -650,8 +662,9 @@ int sock_syscall(uint32_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int
             fd = install(s, (int)(o[3] & 0xffff), (int)(o[3] >> 16), flags, err);
             struct sockaddr_storage ss; int sl = sizeof ss;
             if (fd >= 0 && !getpeername(s, (struct sockaddr *)&ss, &sl)) bsd_fd(fd)->connected = 1;
-        } else if ((fd = bsd_fd_new(kind, (HANDLE)(uintptr_t)o[0], flags)) < 0) {
-            CloseHandle((HANDLE)(uintptr_t)o[0]); *err = D_EMFILE;
+        } else if ((fd = bsd_fd_take(kind, (HANDLE)(uintptr_t)o[0], flags, out, olen)) < 0) {
+            if (o[0] && kind != FD_VFS) CloseHandle((HANDLE)(uintptr_t)o[0]);
+            *err = D_EMFILE;
         }
         free(out);
         if (fd >= 0) *val = fd;

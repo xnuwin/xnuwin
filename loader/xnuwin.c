@@ -255,8 +255,21 @@ int main(int argc, char **argv) {
     timer_resolution_1ms();            // common/timeres.h
     int i = 1;
     const char *argv0 = NULL, *exec_path = NULL, *sigstate = NULL, *vfs_stdio[3];
-    int nvfs = 0, npty = 0;
+    int nvfs = 0, npty = 0, nfd = 0;
     const char *pty_stdio[3];
+    if (argc > 1) for (int k = 1; k + 1 < argc && argv[k][0] == '-'; k++) {   // --args-from FILE: the rest of the command line (bsd.c, arg_cmdline)
+        if (!strcmp(argv[k], "--root")) { k++; continue; }
+        if (strcmp(argv[k], "--args-from")) continue;
+        char **more = read_envfile(argv[k + 1]);
+        int m = 0;
+        if (more == g_envp_default) DIE("--args-from: cannot read %s\n", argv[k + 1]);
+        while (more[m]) m++;
+        char **all = calloc((size_t)(k + m + 1), sizeof *all);
+        memcpy(all, argv, (size_t)k * sizeof *all); memcpy(all + k, more, (size_t)m * sizeof *all);
+        argv = all; argc = k + m;
+        break;
+    }
+    const char **fd_specs = calloc((size_t)argc + 1, sizeof *fd_specs);
     // the default root: %USERPROFILE%\.macos (tools/install-macos.ps1 makes it), else <xnuwin.exe's folder>\root
     {
         char prof[MAX_PATH], dyld[MAX_PATH + 32], sys[MAX_PATH + 32];
@@ -282,6 +295,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--sig") && i + 1 < argc) sigstate = argv[++i];               // from execve
         else if (!strcmp(argv[i], "--vfs-fd") && i + 1 < argc) { if (nvfs < 3) vfs_stdio[nvfs++] = argv[i + 1]; i++; }   // from execve
         else if (!strcmp(argv[i], "--pty-fd") && i + 1 < argc) { if (npty < 3) pty_stdio[npty++] = argv[i + 1]; i++; }   // from execve
+        else if (!strcmp(argv[i], "--fd") && i + 1 < argc) fd_specs[nfd++] = argv[++i];        // from execve, posix_spawn
         else if (!strcmp(argv[i], "--fork") && i + 1 < argc) fork_section = _strtoui64(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--pid") && i + 1 < argc) { xnuwin_pid = atoi(argv[++i]); xnuwin_pgid = xnuwin_pid; }   // launchd: --pid 1        else usage();
     }
@@ -340,6 +354,7 @@ int main(int argc, char **argv) {
     { extern int vfs_exists(const char *); if (!dyld_on_ntfs && !vfs_exists("/usr/lib/dyld")) DIE("no /usr/lib/dyld under the root %s (--root)\n", root_dir); }
     for (int k = 0; k < nvfs; k++) { extern void bsd_stdio_vfs(const char *); bsd_stdio_vfs(vfs_stdio[k]); }
     for (int k = 0; k < npty; k++) { extern void bsd_stdio_pty(const char *); bsd_stdio_pty(pty_stdio[k]); }
+    for (int k = 0; k < nfd; k++) { extern void bsd_exec_fd(const char *); bsd_exec_fd(fd_specs[k]); }
     inject_init(root_dir);             // before anything is mapped (fork children map more later)
 
     if (fork_section) {                // a fork child: the parent's memory has everything dyld built (never returns)

@@ -9,7 +9,8 @@
 #define LD_PATH 1024                   // macOS frameworks nest deep; Windows paths beyond MAX_PATH use \\?\ internally
 
 extern int verbose;
-#define LOG(...)  fprintf(stderr, "[xnuwin] " __VA_ARGS__)
+#include "../common/logline.h"
+#define LOG(...)  log_line("[xnuwin] " __VA_ARGS__)
 #define VLOG(...) do { if (verbose) LOG(__VA_ARGS__); } while (0)
 #define DIE(...)  do { LOG(__VA_ARGS__); fflush(stderr); ExitProcess(3); } while (0)
 
@@ -216,12 +217,14 @@ const char *bsd_mapping_at(uint64_t addr, uint64_t *off);
 typedef struct { uint64_t base, size, off; char path[160]; } fork_fmap;   // fork hands the table to the child
 int bsd_export_maps(fork_fmap *out, int max);
 void bsd_import_maps(const fork_fmap *in, int n);
-typedef struct { uint64_t addr, len, base, secoff, sec; } fork_fview;   // read-only file views (bsd.c)
+typedef struct { uint64_t addr, len, base, secoff, sec; uint32_t shared, prot; } fork_fview;   // file views (bsd.c)
 int bsd_fview_export(fork_fview *out, int max);
 void bsd_fview_uninherit(void);
 int bsd_fview_import(const fork_fview *in, int n);
 int bsd_fview_free(uint64_t addr, uint64_t len);
 int bsd_fview_writable(uint64_t addr, uint64_t len);
+int bsd_fview_private(uint64_t addr, uint64_t len);
+HANDLE bsd_fview_section(uint64_t addr, uint64_t size, int copy, uint64_t *off);
 
 // xnuwin.c
 void xnuwin_backtrace(uint64_t pc, uint64_t fp);
@@ -255,7 +258,7 @@ int sig_read(swapblk *b, HANDLE h, void *buf, DWORD n, DWORD *got, BOOL *ok);
 void sig_exec_handoff(void);           // execve: the new process takes over our mailbox
 int sig_exit_code(int sig);            // the exit code of a process killed by sig
 int sig_status_from_code(DWORD code);  // wait4: Darwin status from a child's exit code
-typedef struct { uint64_t acts[32][3]; uint32_t mask; int32_t pgid; } sig_forkstate;
+typedef struct { uint64_t acts[32][3]; uint32_t mask; int32_t pgid, umask; } sig_forkstate;
 void sig_export(swapblk *b, sig_forkstate *s);
 void sig_import(swapblk *b, const sig_forkstate *s);
 void sig_exec_state(char *out, size_t n);   // execve: dispositions and mask for the new image (--sig)

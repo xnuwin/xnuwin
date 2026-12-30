@@ -14,7 +14,7 @@ $WIN -o out/xnuwin.exe loader/xnuwin.c loader/dyldboot.c loader/kern.c loader/bs
      loader/fork.c loader/signal.c loader/psynch.c loader/psynch_rw.c loader/pty.c loader/vfs.c loader/shreg.c loader/mem.c loader/workq.c loader/commpage.c loader/names.c loader/watch.c loader/hostcall.c loader/sock.c loader/necp.c common/inject_scan.c \
      -lbcrypt -lsynchronization -lpsapi -lwinmm -lws2_32                    # the shim: one per macOS process
 $WIN -o out/xnuwin-server.exe server/server.c server/vfs.c server/ondemand.c server/shreg.c server/sysvol.c server/apfs.c server/dnssd.c -ladvapi32 -luser32 -lwinmm -lws2_32   # Mach IPC, mounts, host names
-$WIN -o out/xnuwin-display.exe display/xnuwin-display.c display/seamless.c -ld3d12 -ldxgi -ldxguid -luser32 -lgdi32 -lwinmm   # the screen, or each window (seamless)
+$WIN -o out/xnuwin-display.exe display/xnuwin-display.c display/seamless.c display/sound.c -lole32 -ld3d12 -ldxgi -ldxguid -luser32 -lgdi32 -lwinmm   # the screen, or each window (seamless)
 $WIN -o out/xnuwin-setup.exe setup/xnuwin-setup.c setup/hfs.c setup/payload.c setup/inflate.c setup/xz.c server/apfs.c   # builds a root from the installer
 $WIN -o out/xnuwin-prep.exe prep/xnuwin-prep.c common/inject_scan.c    # prepares a root once (injection index)
 $WIN -o out/conpty.exe test/conpty.c                                    # tests: interactive programs in a pseudoconsole
@@ -27,6 +27,8 @@ MAC="clang -target x86_64-apple-macos13 -O1 -Wall -ffreestanding -fno-builtin \
 mkdir -p out/XnuwinHID.plugin/Contents/MacOS
 $MAC -bundle -o out/XnuwinHID.plugin/Contents/MacOS/XnuwinHID hid/XnuwinHID.c test/libSystem.tbd   # keyboard and pointer
 cp hid/Info.plist out/XnuwinHID.plugin/Contents/Info.plist
+mkdir -p out/XnuwinSound.driver/Contents/MacOS; cp sound/Info.plist out/XnuwinSound.driver/Contents/Info.plist
+$MAC -bundle -Wl,-adhoc_codesign -o out/XnuwinSound.driver/Contents/MacOS/XnuwinSound sound/XnuwinSound.c test/libSystem.tbd   # sound output: /Library/Audio/Plug-Ins/HAL
 $MAC -Wl,-e,_main -o out/xnuwin-dnssd helper/dnssd.c test/libSystem.tbd          # host names for Network.framework
 $MAC -Wl,-e,_main -o out/xnuwin-mds session/mds.c test/libSystem.tbd             # Spotlight's server: no results
 cc -O1 -Wall -o /tmp/entitle tools/entitle.c                                     # (runs here: adds entitlements)

@@ -17,7 +17,8 @@
 #include <string.h>
 #include <stdlib.h>
 
-#define LOG(...) fprintf(stderr, "[xnuwin-server] " __VA_ARGS__)
+#include "../common/logline.h"
+#define LOG(...) log_line("[xnuwin-server] " __VA_ARGS__)
 
 #define E_PERM 1
 #define E_NOENT 2
@@ -322,6 +323,8 @@ static uint64_t cache_tick, cache_bytes;
 static SRWLOCK cache_lk = SRWLOCK_INIT;
 #define CACHE_MAX (6ull << 30)         // pagefile-backed; the shared cache alone is ~4.6 GB
 
+static _Thread_local double stg[8]; static _Thread_local LONGLONG stg_t;   // stages of an open, in ms
+static void stage(int k) { LARGE_INTEGER q, f; QueryPerformanceCounter(&q); QueryPerformanceFrequency(&f); if (k >= 0) stg[k] += (double)(q.QuadPart - stg_t) * 1000 / (double)f.QuadPart; stg_t = q.QuadPart; }
 static HANDLE cache_get(int mid, uint64_t ino, uint64_t *size) {   // a new reference, or NULL
     HANDLE r = NULL;
     AcquireSRWLockExclusive(&cache_lk);
@@ -446,12 +449,15 @@ static HANDLE job_edit(int mid, uint64_t ino, HANDLE arch, uint64_t off, uint64_
     uint64_t base = off & ~0xFFFFull, cap = (size + 1 + 0xFFFF) & ~0xFFFFull;   // a NUL past the end
     const uint8_t *src = MapViewOfFile(arch, FILE_MAP_READ, (DWORD)(base >> 32), (DWORD)base, (SIZE_T)(off - base + size));
     if (!src) return NULL;
+    stage(3);
     HANDLE sec = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_EXECUTE_READWRITE, 0, (DWORD)cap, NULL);
     uint8_t *v = sec ? MapViewOfFile(sec, FILE_MAP_WRITE, 0, 0, 0) : NULL;
     char label[256];
     int n = 0;
     if (v) { memcpy(v, src + (off - base), size); n = ondemand_edit(v, size, label, sizeof label); UnmapViewOfFile(v); }
+    stage(4);
     UnmapViewOfFile(src);
+    stage(5);
     if (n) {
         if (!seen) {
             AcquireSRWLockExclusive(&lk);
@@ -474,22 +480,28 @@ static HANDLE job_edit(int mid, uint64_t ino, HANDLE arch, uint64_t off, uint64_
 // Executable, so the shared region can map code from it.
 HANDLE vfs_file_section(uint64_t mid, uint64_t ino, uint64_t *size, uint64_t *offset, int *err) {
     *offset = 0;
+    memset(stg, 0, sizeof stg); stage(-1);
     HANDLE sec = cache_get((int)mid, ino, size);
+    stage(0);
     if (sec) return sec;
     mnt *m = mnt_get(mid);
+    stage(1);
     if (!m) { *err = E_NOENT; return NULL; }
     if (m->sv) {                                             // the system volume: a range of its archive, no copy
         sec = sysvol_section(m->sv, ino, size, offset);
         int job = sec && is_job_file(m, ino);
+        stage(2);
         ReleaseSRWLockExclusive(&m->lk);                     // the archive never changes: copies are made unlocked
         if (job) {                                           // launchd's job file, edited (see ondemand.c)
             HANDLE c = job_edit(m->id, ino, sec, *offset, *size);
             if (c) { CloseHandle(sec); sec = c; *offset = 0; cache_put(m->id, ino, *size, sec); }
             else job = 0;
+            stage(6);
         }
         if (sec && !job && *size >= SYSVOL_COPY_MIN) {               // except a big file: a copy of its own (see sysvol_copy)
             HANDLE c = sysvol_copy(m, ino, *size, sec, *offset);
             if (c) { CloseHandle(sec); sec = c; *offset = 0; cache_put(m->id, ino, *size, sec); }
+            stage(7);
         }
         if (!sec) *err = E_NOENT;
         return sec;
@@ -626,8 +638,15 @@ void vfs_automount(const char *root) {
     }
     // the OS cryptex, then the App cryptex (Safari and its frameworks: /Applications/Safari.app links into it), from
     // <root>\.cryptex\app.dmg (tools/install-macos.ps1) or Preboot's cryptex1\current\app.dmg
-    static const struct { const char *file, *name, *point; } cx[] = {
-        { "os.dmg", "OS", "/System/Cryptexes/OS" }, { "app.dmg", "App", "/System/Cryptexes/App" } };
+    // With the system volume they are in the Preboot volume, where its own links /System/Cryptexes/* lead, as on a Mac:
+    // Apple's code builds a file's path anew from its volume and its place there (LaunchServices found no Safari)
+    static const struct { const char *file, *name, *point, *real; } cx[] = {
+        { "os.dmg", "OS", "/System/Cryptexes/OS", "/System/Volumes/Preboot/Cryptexes/OS" },
+        { "app.dmg", "App", "/System/Cryptexes/App", "/System/Volumes/Preboot/Cryptexes/App" } };
+    if (system) {
+        static const char *dirs[] = { "System", "System\\Volumes", "System\\Volumes\\Preboot", "System\\Volumes\\Preboot\\Cryptexes" };
+        for (int k = 0; k < 4; k++) { snprintf(point, sizeof point, "%s%s\\%s", lp, root, dirs[k]); CreateDirectoryA(point, NULL); }
+    }
     for (int k = 0; k < 2; k++) {
         snprintf(image, sizeof image, "%s%s\\.cryptex\\%s", lp, root, cx[k].file);
         DWORD ia = GetFileAttributesA(image);
@@ -640,7 +659,7 @@ void vfs_automount(const char *root) {
         if (ia == INVALID_FILE_ATTRIBUTES || (ia & FILE_ATTRIBUTE_DIRECTORY)) continue;
         // the mount point: in the system volume when that is mounted (a symlink to Preboot there, as on macOS)
         if (!system && (pa == INVALID_FILE_ATTRIBUTES || !(pa & FILE_ATTRIBUTE_DIRECTORY))) { LOG("automount: no mount point %s\n", point); continue; }
-        int e = do_mount("apfs", cx[k].point, image, root);
+        int e = do_mount("apfs", system ? cx[k].real : cx[k].point, image, root);
         if (e) LOG("automount of the %s cryptex failed (error %d)\n", cx[k].name, e);
     }
 }

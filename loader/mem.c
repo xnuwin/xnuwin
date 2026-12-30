@@ -122,6 +122,14 @@ void mem_release_all(void) {
     nregs = 0;
 }
 
+uint32_t mem_lazy_prot(uint64_t a) {      // the Windows protection of the lazy region at a, 0: none there
+    lock();
+    const mregion *r = lazy_at(a);
+    uint32_t p = r ? r->lazy : 0;
+    unlock();
+    return p;
+}
+
 int mem_snapshot(mregion *out, int max) {
     lock();
     int n = nregs < max ? nregs : max;

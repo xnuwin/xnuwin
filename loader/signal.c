@@ -880,11 +880,13 @@ void sig_export(swapblk *b, sig_forkstate *s) {
     memcpy(s->acts, acts, sizeof acts);
     s->mask = b->sigmask;
     s->pgid = xnuwin_pgid;
+    { extern int bsd_umask_get(void); s->umask = bsd_umask_get(); }
 }
 void sig_import(swapblk *b, const sig_forkstate *s) {
     memcpy(acts, s->acts, sizeof acts);
     b->sigmask = s->mask;
     xnuwin_pgid = s->pgid;
+    { extern void bsd_umask_set(int); bsd_umask_set(s->umask); }
     if (box) box->pgid = xnuwin_pgid;
 }
 // execve keeps ignored signals ignored and the mask; caught ones go back to SIG_DFL
@@ -893,12 +895,14 @@ void sig_exec_state(char *out, size_t n) {
     for (int s = 1; s < NSIG; s++) if (acts[s].handler == SIG_IGN) ign |= BIT(s);
     swapblk *b = blk();
     extern DWORD xnuwin_ppid(void);
-    snprintf(out, n, "%u,%u,%ld,%ld,%lu", ign, b ? b->sigmask : 0, (long)xnuwin_pid, (long)xnuwin_pgid, xnuwin_ppid());
+    extern int bsd_umask_get(void);
+    snprintf(out, n, "%u,%u,%ld,%ld,%lu,%d", ign, b ? b->sigmask : 0, (long)xnuwin_pid, (long)xnuwin_pgid, xnuwin_ppid(), bsd_umask_get());
 }
 // (called before the first thread_attach, which tells xnuwin-server our pid; sig_init applies the mask)
 void sig_set_exec_state(const char *s) {
-    unsigned ign = 0, mask = 0; long pid = 0, pgid = 0; unsigned long ppid = 1;
-    if (sscanf(s, "%u,%u,%ld,%ld,%lu", &ign, &mask, &pid, &pgid, &ppid) < 5) return;
+    unsigned ign = 0, mask = 0; long pid = 0, pgid = 0; unsigned long ppid = 1; int um = 022;
+    if (sscanf(s, "%u,%u,%ld,%ld,%lu,%d", &ign, &mask, &pid, &pgid, &ppid, &um) < 5) return;
+    { extern void bsd_umask_set(int); bsd_umask_set(um); }
     for (int i = 1; i < NSIG; i++) if (ign & BIT(i)) acts[i].handler = SIG_IGN;
     xnuwin_pid = (int32_t)pid; xnuwin_pgid = (int32_t)pgid;
     extern void xnuwin_set_ppid(DWORD);
