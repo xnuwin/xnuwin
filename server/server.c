@@ -1277,15 +1277,17 @@ static int64_t lock_request(task *t, const uint64_t *a, xw_resp *r) {
 // started over 2,600 times in an hour; each start costs a process). Held, its next exec fails with EBADARCH, as for a
 // program with no x86_64 code: launchd then says the job "could not initialize" and stops starting it, and lookups
 // of its services fail as for a missing one. XNUWIN_FULL_BOOT=1: none held.
+// Only launchd's own children count and are held: somebody trying a program of theirs in Terminal may let it crash as
+// often as they like (the sixth start said "bad CPU type in executable").
 #define SIG_EXIT_TAG 0x5EC00000u       // loader/signal.c: the exit code of a process killed by a signal (| sig)
 #define HOLD_CRASHES 5                 // crashes...
 #define HOLD_WINDOW_MS (10 * 60 * 1000)   // ...within 10 minutes
 typedef struct { char path[512]; ULONGLONG at[HOLD_CRASHES]; int n, held; } crashrec;
 static crashrec crashes[256];
 static int ncrashes;
-static void crash_note(const char *path, DWORD code) {   // under L
+static void crash_note(const char *path, DWORD code, DWORD ppid) {   // under L
     uint32_t sig = code & 0xFF;
-    if ((code & ~0xFFu) != SIG_EXIT_TAG || !path[0] || !ondemand_active()) return;
+    if ((code & ~0xFFu) != SIG_EXIT_TAG || !path[0] || ppid != 1 || !ondemand_active()) return;
     // launchd starts every service through xpcproxy: when it crashes before its exec, the service is what is broken
     // (each one crashes there in its own way), and holding xpcproxy would stop every service from starting. On a new
     // root, five such crashes of different services in 40 s held it, and nothing started after that.
@@ -1328,7 +1330,7 @@ static void CALLBACK on_task_death(PVOID param, BOOLEAN timed_out) {
         // (the newer image may be gone from the list already: execd, set when it said hello, says so too. Without
         // it, sandboxed services crashing at start were counted against /usr/libexec/xpcproxy, which was held, and
         // then no launchd service started at all: Safari's SandboxBroker, its History agent)
-        if (!newer && !t->execd) crash_note(t->path, t->exit_code);
+        if (!newer && !t->execd) crash_note(t->path, t->exit_code, t->ppid);
     }
     WakeAllConditionVariable(&proc_cv);
     WakeAllConditionVariable(&t->pn_cv);
@@ -1669,7 +1671,7 @@ static DWORD WINAPI conn_main(LPVOID param) {
         case OP_PROGRAM_HELD: {
             char p[512];
             snprintf(p, sizeof p, "%.*s", (int)plen, (const char *)payload);
-            r.ret = program_held(p);
+            r.ret = t->ppid == 1 && program_held(p);
             break;
         }
         case OP_PROC_SET:
