@@ -106,7 +106,10 @@ void commpage_init(void) {
     *(uint16_t *)(p + 0x026) = 64;                          // _COMM_PAGE_CACHE_LINESIZE
     p[0x034] = p[0x035] = p[0x036] = p[0x022];              // active / physical / logical CPUs
     p[0x037] = 1;                                           // _COMM_PAGE_CPU_CLUSTERS
-    *(uint64_t *)(p + 0x038) = ms.ullTotalPhys;             // _COMM_PAGE_MEMORY_SIZE
+    // _COMM_PAGE_MEMORY_SIZE, and not more than just under 32 GB (hw.memsize says the true size): from 32 GB on Apple's malloc
+    // makes each program a "medium" zone, whose first region is 128 MB. macOS counts its pages as they are touched, Windows
+    // all at once: 150 programs, 19 GB
+    *(uint64_t *)(p + 0x038) = ms.ullTotalPhys < (32ull << 30) - 4096 ? ms.ullTotalPhys : (32ull << 30) - 4096;
     *(uint32_t *)(p + 0x044) = 0;                           // _COMM_PAGE_KDEBUG_ENABLE: off
     p[0x04D] = 12;                                          // _COMM_PAGE_KERNEL_PAGE_SHIFT
     p[0x04E] = 12;                                          // _COMM_PAGE_USER_PAGE_SHIFT_64
