@@ -34,6 +34,7 @@ typedef struct {
     // slave -> master
     uint32_t out_r, out_w;
     uint8_t in[QN], out[QN];
+    int32_t had_slave;                    // a slave was open: with none left, the master reads end of file
 } pty_shared;
 
 static const p_termios tio_default = {
@@ -50,6 +51,16 @@ static void names(int idx, char *sec, char *ein, char *eout, size_t n) {
     snprintf(ein, n, "Local\\xnuwin-pty-%d-in", idx);
     snprintf(eout, n, "Local\\xnuwin-pty-%d-out", idx);
 }
+
+// Every open slave fd holds a handle to one named event, its h: the name is there as long as any program, however it
+// ended, has the slave open.
+static HANDLE slave_mark(int idx, int make) {
+    char n[64];
+    snprintf(n, sizeof n, "Local\\xnuwin-pty-%d-slave", idx);
+    return make ? CreateEventA(NULL, TRUE, FALSE, n) : OpenEventA(SYNCHRONIZE, FALSE, n);
+}
+static int slave_open(int idx) { HANDLE h = slave_mark(idx, 0); if (h) CloseHandle(h); return h != NULL; }
+static int hung_up(const pty_shared *s) { return s->had_slave && !slave_open(s->index); }
 
 static int fd_index(fdent *e) {           // "/dev/ttys003" or "/dev/ptmx/3"
     const char *p = e->mac_path;
@@ -87,7 +98,7 @@ static void sync_events(pty_shared *s, HANDLE ein, HANDLE eout) {
     int canon = (s->t.lflag & 0x100) != 0;
     int in_ready = canon ? s->line_r != s->line_w : s->in_r != s->in_w;
     if (in_ready) SetEvent(ein); else ResetEvent(ein);
-    if (s->out_r != s->out_w) SetEvent(eout); else ResetEvent(eout);
+    if (s->out_r != s->out_w || hung_up(s)) SetEvent(eout); else ResetEvent(eout);
 }
 
 static void out_put(pty_shared *s, const void *p, uint32_t n) {        // to the master (echo drops what does not fit)
@@ -121,6 +132,7 @@ static void line_done(pty_shared *s) {
 static void flush_in(pty_shared *s) { s->in_r = s->in_w; s->line_r = s->line_w; s->can_len = 0; s->lnext = 0; }
 
 extern int sig_kill(int32_t pid, int sig);
+extern int sig_takes(swapblk *b, int sig);
 
 // ttyinput: one byte typed (the master wrote it). Returns a signal to send, or 0.
 static int input_byte(pty_shared *s, uint8_t c) {
@@ -159,6 +171,19 @@ static int get_ctty(void) {
     if (ctty == -2) { char v[16]; ctty = GetEnvironmentVariableA("XNUWIN_CTTY", v, sizeof v) ? atoi(v) : -1; }
     return ctty;
 }
+int pty_ctty_dev(void) { return get_ctty() >= 0 ? 16 << 24 | get_ctty() : 0; }
+void pty_no_ctty(void) { ctty = -1; SetEnvironmentVariableA("XNUWIN_CTTY", NULL); }
+int32_t pty_dev_fg(uint32_t dev) {
+    char sn[64], in[64], on[64];
+    if (dev >> 24 != 16) return 0;
+    names((int)(dev & 0xffffff), sn, in, on, sizeof sn);
+    HANDLE m = OpenFileMappingA(FILE_MAP_READ, FALSE, sn);
+    const pty_shared *s = m ? MapViewOfFile(m, FILE_MAP_READ, 0, 0, sizeof *s) : NULL;
+    int32_t fg = s ? s->fg_pgrp : 0;
+    if (s) UnmapViewOfFile(s);
+    if (m) CloseHandle(m);
+    return fg;
+}
 
 // 1: the path is a pty's (e is set up, or *err says why not); 0: not a pty path
 int pty_open(const char *mac, int flags, fdent *e, int *err) {
@@ -170,6 +195,7 @@ int pty_open(const char *mac, int flags, fdent *e, int *err) {
     char sn[64], in[64], on[64];
     if (master) {
         for (idx = 0; idx < PTY_MAX; idx++) {
+            if (slave_open(idx)) continue;                        // an earlier one's slave is still open
             names(idx, sn, in, on, sizeof sn);
             HANDLE m = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, sizeof(pty_shared), sn);
             if (!m) continue;
@@ -199,7 +225,9 @@ int pty_open(const char *mac, int flags, fdent *e, int *err) {
     pty_shared *s; HANDLE ei, eo;
     if (!view(idx, m, &s, &ei, &eo)) { CloseHandle(m); *err = D_ENOENT; return 1; }
     if (!s->unlocked) { CloseHandle(m); *err = D_EPERM; return 1; }
-    e->kind = FD_PTS; e->h = m; e->flags = flags;
+    e->kind = FD_PTS; e->h = slave_mark(idx, 1); e->flags = flags;
+    s->had_slave = 1;
+    CloseHandle(m);                                               // (this process's view keeps the section)
     free(e->mac_path);
     char p[32]; snprintf(p, sizeof p, "/dev/ttys%03d", idx); e->mac_path = _strdup(p);
     return 1;
@@ -207,7 +235,7 @@ int pty_open(const char *mac, int flags, fdent *e, int *err) {
 
 static pty_shared *fd_view(fdent *e, HANDLE *ei, HANDLE *eo) {
     pty_shared *s;
-    return view(fd_index(e), e->h, &s, ei, eo) ? s : NULL;
+    return view(fd_index(e), e->kind == FD_PTM ? e->h : NULL, &s, ei, eo) ? s : NULL;
 }
 
 // ---- read / write ------------------------------------------------------------------------------
@@ -217,6 +245,15 @@ int64_t pty_read(fdent *e, uint8_t *buf, size_t n, int *err) {
     if (!s) { *err = 5; return -1; }                             // EIO
     if (!n) return 0;
     for (;;) {
+        // a background job of this terminal may not read it: SIGTTIN stops it until fg. (Not a group no shell looks
+        // after, nor one that ignores the signal: XNU fails those with EIO, here they read as before)
+        int32_t fg = s->fg_pgrp, one; int orphaned;
+        if (e->kind == FD_PTS && fg && fg != xnuwin_pgid && fg != xnuwin_pid && s->index == get_ctty() &&
+            sig_takes(blk(), 21) && procs_members(xnuwin_pgid, &one, 1, &orphaned) && !orphaned) {
+            sig_kill(0, 21);
+            if (sig_wait(blk(), 0, NULL, 0) == -2) { *err = D_EINTR; return -1; }   // (a stop is waited out in there)
+            continue;
+        }
         lock(s);
         size_t got = 0;
         if (e->kind == FD_PTM) {
@@ -239,8 +276,9 @@ int64_t pty_read(fdent *e, uint8_t *buf, size_t n, int *err) {
         unlock(s);
         if (got) return (int64_t)got;
         if (e->flags & 0x4) { *err = 35; return -1; }            // O_NONBLOCK: EAGAIN
-        HANDLE w = e->kind == FD_PTM ? eo : ei;
-        if (sig_wait(blk(), 1, &w, INFINITE) == -2) { *err = D_EINTR; return -1; }
+        if (e->kind == FD_PTM && hung_up(s) && s->out_r == s->out_w) return 0;   // no slave left: end of file
+        HANDLE w = e->kind == FD_PTM ? eo : ei;                  // (a program that is killed closes its slave silently)
+        if (sig_wait(blk(), 1, &w, e->kind == FD_PTM ? 200 : INFINITE) == -2) { *err = D_EINTR; return -1; }
     }
 }
 
@@ -319,9 +357,10 @@ int pty_ioctl(fdent *e, uint32_t req, int64_t a3, int *err) {
         ctty = s->index;
         char v[16]; snprintf(v, sizeof v, "%d", ctty);
         SetEnvironmentVariableA("XNUWIN_CTTY", v);               // children inherit it (/dev/tty)
+        procs_group(3, (uint32_t)pty_ctty_dev());
         return 1;
     }
-    case 0x20007471: ctty = -1; SetEnvironmentVariableA("XNUWIN_CTTY", NULL); return 1;     // TIOCNOTTY
+    case 0x20007471: pty_no_ctty(); procs_group(3, 0); return 1;     // TIOCNOTTY
     case 0x40047478: *(int32_t *)arg = s->sid; return 1;          // TIOCGSID
     case 0x4004667f: {                                            // FIONREAD
         lock(s);
@@ -362,8 +401,16 @@ int pty_readable(fdent *e) {
     HANDLE ei, eo;
     pty_shared *s = fd_view(e, &ei, &eo);
     if (!s) return 1;
-    if (e->kind == FD_PTM) return s->out_r != s->out_w;
+    if (e->kind == FD_PTM) return s->out_r != s->out_w || hung_up(s);
     return (s->t.lflag & 0x100) ? s->line_r != s->line_w : s->in_r != s->in_w;
+}
+// a slave fd of this process was closed: the master, if it waits, looks whether it was the last
+void pty_slave_closed(const char *mac_path) {
+    char sn[64], in[64], on[64];
+    if (!mac_path || strncmp(mac_path, "/dev/ttys", 9)) return;
+    names(atoi(mac_path + 9), sn, in, on, sizeof sn);
+    HANDLE h = slave_open(atoi(mac_path + 9)) ? NULL : OpenEventA(EVENT_MODIFY_STATE, FALSE, on);
+    if (h) { SetEvent(h); CloseHandle(h); }
 }
 HANDLE pty_read_event(fdent *e) {
     HANDLE ei, eo;
