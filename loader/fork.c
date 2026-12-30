@@ -183,6 +183,7 @@ int xnuwin_each_child(int (*fn)(int32_t pid, int sig), int sig) {
 
 // ---- parent ---------------------------------------------------------------------------
 int64_t xnuwin_fork(swapblk *b, int *err) {
+    tmark("fork called");
     // The caller's state, from the gate's frame (kern.c): [0] its rbp, [1] the return
     // address in the stub, [-1..-10] rdi rsi r8 r9 r10 rbx r12 r13 r14 r15.
     uint64_t *f = b->gate_frame;
@@ -238,7 +239,9 @@ int64_t xnuwin_fork(swapblk *b, int *err) {
     STARTUPINFOA si; PROCESS_INFORMATION pi;
     memset(&si, 0, sizeof si); si.cb = sizeof si;
     fflush(stdout); fflush(stderr);
+    tmark("fork: starting the child");
     BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    tmark("fork: child created");
     bsd_fview_uninherit();
     free(cmd);
     int64_t pid = -1;
@@ -258,6 +261,7 @@ int64_t xnuwin_fork(swapblk *b, int *err) {
     UnmapViewOfFile(fb);
     free(runs);
     CloseHandle(sec); CloseHandle(ready); CloseHandle(self);
+    tmark("fork: back in the parent");
     if (pid < 0) { *err = 35; return -1; }       // EAGAIN
     b->sys_second = 0;                            // rdx = 0: parent
     return pid;
@@ -438,6 +442,7 @@ void fork_child_finish(swapblk *b) {
     if (failed) LOG("fork child: %d regions could not be copied\n", failed);
     prof_fork_copy = prof_now() - t0;
     VLOG("fork child: memory copied\n");
+    tmark("child: memory copied");
     bsd_import_fds(fb->fds, fb->nfds);
     sig_import(b, &fb->sig);
     size_t psz;
@@ -446,6 +451,7 @@ void fork_child_finish(swapblk *b) {
     bsd_import_maps(fb->maps, fb->nmaps);
     if (fb->shreg_base) { extern void shreg_fork_child(HANDLE); shreg_fork_child(parent); }
     SetCurrentDirectoryA(fb->cwd);
+    tmark("child: files, shared region");
     xnuwin_stack_lo = fb->stack_lo; xnuwin_stack_hi = fb->stack_hi;
 
     // TSD: the parent's slots; slot 3 is our own thread port. The array itself, when the child

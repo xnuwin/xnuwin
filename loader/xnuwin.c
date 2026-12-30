@@ -131,6 +131,17 @@ static LONG CALLBACK veh(PEXCEPTION_POINTERS ep) {
                 ep->ExceptionRecord->ExceptionInformation[0] ? "writing" : "reading",
                 (unsigned long long)ep->ExceptionRecord->ExceptionInformation[1]);
     fprintf(stderr, "\n");
+    if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->ExceptionInformation[1] > 0xFFFF) {
+        // the memory around the bad address: a guard, a hole, or a block's end (state 1000 committed, 2000 reserved, 10000 free)
+        uint64_t at = ep->ExceptionRecord->ExceptionInformation[1];
+        MEMORY_BASIC_INFORMATION m;
+        for (int k = -1; k <= 1; k++) {
+            uint64_t q = k < 0 ? (at & ~0xFFFull) - 0x1000 : k == 0 ? at : (at & ~0xFFFull) + 0x1000;
+            if (VirtualQuery((void *)(uintptr_t)q, &m, sizeof m))
+                fprintf(stderr, "  memory %s: 0x%llX+0x%llX state %lx protection %lx, allocation 0x%llX\n", k < 0 ? "before" : k ? "after " : "there ",
+                        (unsigned long long)(uintptr_t)m.BaseAddress, (unsigned long long)m.RegionSize, m.State, m.Protect, (unsigned long long)(uintptr_t)m.AllocationBase);
+        }
+    }
     {                                  // which program (the end of the command line: the macOS path and its arguments)
         const char *cl = GetCommandLineA(), *ep = strstr(cl, "--exec-path");
         const char *show = ep ? ep : (strlen(cl) > 200 ? cl + strlen(cl) - 200 : cl);
@@ -250,8 +261,20 @@ static void usage(void) {
     ExitProcess(2);
 }
 
+void tmark(const char *what) {
+    static int on = -1;
+    if (on < 0) on = GetEnvironmentVariableA("XNUWIN_TIMES", NULL, 0) != 0;
+    if (!on) return;
+    FILETIME ft; GetSystemTimePreciseAsFileTime(&ft);
+    uint64_t t = ((uint64_t)ft.dwHighDateTime << 32 | ft.dwLowDateTime) / 10 % 1000000000ull;
+    char s[128]; DWORD n;
+    int k = snprintf(s, sizeof s, "[t] %llu %lu %s\n", (unsigned long long)t, GetCurrentProcessId(), what);
+    WriteFile(GetStdHandle(STD_ERROR_HANDLE), s, (DWORD)k, &n, NULL);
+}
+
 int main(int argc, char **argv) {
     prof_start = prof_now();
+    tmark("main");
     timer_resolution_1ms();            // common/timeres.h
     int i = 1;
     const char *argv0 = NULL, *exec_path = NULL, *sigstate = NULL, *vfs_stdio[3];
@@ -324,6 +347,7 @@ int main(int argc, char **argv) {
     snprintf(dyld, sizeof dyld, "%s\\usr\\lib\\dyld", root_dir);
     int dyld_on_ntfs = file_exists(dyld);
 
+    tmark("arguments read, addresses held");
     tls_idx = TlsAlloc();
     if (tls_idx >= 64) DIE("TLS index %lu outside TEB TlsSlots\n", tls_idx);
     AddVectoredExceptionHandler(1, veh);
@@ -331,16 +355,21 @@ int main(int argc, char **argv) {
     kern_init();
     if (sigstate) sig_set_exec_state(sigstate);   // execve: our pid etc. (before the server hears from us)
     xnuwin_windows_start = !exec_path && !fork_section;
+    tmark("kern_init");
     swapblk *b = thread_attach(0);     // connects to xnuwin-server
+    tmark("server connected");
     sig_init();
     extern void commpage_init(void);
     extern void bsd_init(const char *root_dir);
     commpage_init();
+    tmark("commpage");
     bsd_init(root_dir);
+    tmark("bsd_init");
     { extern int vfs_exists(const char *); if (!dyld_on_ntfs && !vfs_exists("/usr/lib/dyld")) DIE("no /usr/lib/dyld under the root %s (--root)\n", root_dir); }
     for (int k = 0; k < nvfs; k++) { extern void bsd_stdio_vfs(const char *); bsd_stdio_vfs(vfs_stdio[k]); }
     for (int k = 0; k < npty; k++) { extern void bsd_stdio_pty(const char *); bsd_stdio_pty(pty_stdio[k]); }
     inject_init(root_dir);             // before anything is mapped (fork children map more later)
+    tmark("inject_init");
 
     if (fork_section) {                // a fork child: the parent's memory has everything dyld built (never returns)
         extern void fork_child_finish(swapblk *);
@@ -425,5 +454,6 @@ int main(int argc, char **argv) {
         server_call(b, OP_PROC_SET, pa, 2, mac, (uint32_t)strlen(mac), po, NULL, NULL);
     }
     extern void xnuwin_dyld_boot(swapblk *, const char *, const char *, const char *, int, char **, char **, char **);
+    tmark("to dyld");
     xnuwin_dyld_boot(b, root_dir, exe, mac, ac, av, g_envp, apple);   // never returns
 }

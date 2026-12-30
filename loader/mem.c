@@ -94,6 +94,13 @@ void mem_commit_range(uint64_t addr, uint64_t len) {
     }
     unlock();
 }
+void mem_commit_lazy(uint64_t below) {       // the regions smaller than this, whole (kern.c, draws())
+    if (!pNtAlloc) return;
+    lock();
+    for (int i = 0; i < nregs; i++)
+        if (regs[i].lazy && regs[i].lazy != PAGE_NOACCESS && regs[i].size < below) commit_reserved(&regs[i], regs[i].addr, regs[i].addr + regs[i].size);
+    unlock();
+}
 void mem_prepare(uint64_t addr, uint64_t len, int write) {
     extern void shreg_arm(uint64_t, uint64_t);
     if (!len) return;
